@@ -225,6 +225,7 @@ pub fn seq_to_minenc_canon_kmer_iter<'a, 'b>(
 /// Invalid characters are ignored, any k-mer containing an invalid character is skipped.
 /// Canonical k-mers are encoded using a minimal encoding scheme and are thus in the range [0, 1/2 * 4^k).
 /// (see Wittler R. General encoding of canonical k-mers. Peer Community Journal. 2023)
+#[time("trace")]
 /// The resulting k-mers are sorted and unique.
 pub fn seq_to_unique_minenc_canon_kmers(
     sequence: &[u8],
@@ -232,14 +233,13 @@ pub fn seq_to_unique_minenc_canon_kmers(
 ) -> Vec<u32> {
     let mut kmers = Vec::new();
     seq_to_unique_minenc_canon_kmers_into(sequence, encoding_data, &mut kmers);
-    kmers.shrink_to_fit();
 
     kmers
 }
 
 /// Like [`seq_to_unique_minenc_canon_kmers`], but writes into `kmers` (cleared first),
 /// reusing its allocation.
-#[time("debug")]
+#[time("trace")]
 pub fn seq_to_unique_minenc_canon_kmers_into(
     sequence: &[u8],
     encoding_data: &KMerEncodingData,
