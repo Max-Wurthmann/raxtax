@@ -1,5 +1,7 @@
 # RAxTax - `raxtax` Accelerates Taxonomic Classification
 
+This is a work-in-progress fork of the original `raxtax` project, go check it out: [github](https://github.com/noahares/raxtax/), [paper](https://academic.oup.com/bioinformatics/article/41/12/btaf620/8328298)
+
 `raxtax` is a fast and efficient k-mer-based non-Bayesian taxonomic classifier for DNA sequences.
 The manuscript is available at [Bioinformatics](https://doi.org/10.1093/bioinformatics/btaf620).
 This project is heavily inspired by the SINTAX algorithm [[1]](#1).
@@ -7,39 +9,37 @@ K-mers are encoded using a minimal encoding scheme for canonical k-mers [[2]](#2
 
 ## Installation
 
-### Precompiled Binaries
+<!-- ### Precompiled Binaries -->
+<!---->
+<!-- Precompiled binaries are available from the [Github Release page](https://github.com/noahares/raxtax/releases/) for Linux, Windows and macOS (Intel and Apple Silicon). -->
+<!---->
+<!-- ### Bioconda (only 64-bit Linux and 64-bit macOS) -->
+<!---->
+<!-- `raxtax` can be installed via: -->
+<!---->
+<!-- ```sh -->
+<!-- conda install bioconda::raxtax -->
+<!-- ``` -->
+<!---->
+<!-- ### [crates.io](https://crates.io/crates/raxtax) -->
+<!---->
+<!-- `raxtax` can be installed via: -->
+<!---->
+<!-- ```sh -->
+<!-- cargo install raxtax -->
+<!-- ``` -->
 
-Precompiled binaries are available from the [Github Release page](https://github.com/noahares/raxtax/releases/) for Linux, Windows and macOS (Intel and Apple Silicon).
-
-### Bioconda (only 64-bit Linux and 64-bit macOS)
-
-`raxtax` can be installed via:
-
-```sh
-conda install bioconda::raxtax
-```
-
-### [crates.io](https://crates.io/crates/raxtax)
-
-`raxtax` can be installed via:
-
-```sh
-cargo install raxtax
-```
-
-### Build From Source
-
-To install from source (with maximum performance):
+This is a work-in-progress and experimental project. Precompiled binaries are not yet available, but you can install from source:
 
 ```sh
-git clone https://github.com/noahares/raxtax.git
+git clone https://github.com/Max-Wurthmann/raxtax
 cd raxtax
 cargo build --profile=ultra
 ```
 
-### Galaxy
-
-`raxtax` is available through the Galaxy toolshed. If you want to use it there, ask your Galaxy administrator to install it.
+<!-- ### Galaxy -->
+<!---->
+<!-- `raxtax` is available through the Galaxy toolshed. If you want to use it there, ask your Galaxy administrator to install it. -->
 
 ## Usage
 
