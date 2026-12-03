@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::process::exit;
 
 use anyhow::{anyhow, Result};
@@ -5,10 +6,11 @@ use clap::Parser;
 use log::Level;
 use logging_timer::timer;
 use raxtax::io::{self, ResultsToPrint};
-use raxtax::parser::{count_sequences_in_file, parse_reference_taxonomy, BatchedSequenceReader};
+use raxtax::parser::{
+    open_cbq_file, open_reference_cbq_file, parse_reference_taxonomy, QueryBatchReader,
+};
 use raxtax::raxtax::{raxtax, RaxtaxSettings};
 use raxtax::utils::{self, KMerEncodingData};
-use std::io::Write;
 
 fn main() {
     // Parse args, set up files and other context
@@ -55,6 +57,7 @@ fn main() {
         utils::report_error(anyhow::Error::from(e), "Failed to set up Multithreading");
         exit(exitcode::OSERR);
     };
+    let threads = rayon::current_num_threads();
     let total_tmr = timer!(Level::Info; "Total Runtime");
 
     let encoding_data = KMerEncodingData::new(args.kmer_size).unwrap_or_else(|e| {
@@ -62,18 +65,20 @@ fn main() {
         exit(exitcode::USAGE);
     });
 
-    // Count number of reference sequences
-    let n_references = count_sequences_in_file(&args.database_path).unwrap_or_else(|e| {
+    let ref_reader = open_reference_cbq_file(&args.database_path).unwrap_or_else(|e| {
         utils::report_error(
             e,
-            format!(
-                "Failed to count sequences in {}",
-                args.database_path.display()
-            ),
+            format!("Failed to open {}", args.database_path.display()),
         );
         exit(exitcode::NOINPUT);
     });
-    let tree = parse_reference_taxonomy(&args.database_path, encoding_data, n_references)
+    let query_file = &args.query_file;
+    let query_cbq = open_cbq_file(query_file).unwrap_or_else(|e| {
+        utils::report_error(e, format!("Failed to open {}", query_file.display()));
+        exit(exitcode::NOINPUT);
+    });
+
+    let tree = parse_reference_taxonomy(&ref_reader, &args.database_path, encoding_data, threads)
         .unwrap_or_else(|e| {
             utils::report_error(
                 e,
@@ -88,22 +93,8 @@ fn main() {
 
     let settings = RaxtaxSettings::from_args(&args);
 
-    let query_file = &args.query_file;
-    let n_queries = count_sequences_in_file(query_file).unwrap_or_else(|e| {
-        utils::report_error(
-            e,
-            format!("Failed to count sequences in {}", query_file.display()),
-        );
-        exit(exitcode::NOINPUT);
-    });
+    let n_queries = query_cbq.num_records();
     let n_queries_remaining = n_queries.saturating_sub(checkpoint.processed_queries.len());
-
-    let query_batch_size = if args.query_batch_size == 0 {
-        n_queries_remaining
-    } else {
-        args.query_batch_size.min(n_queries_remaining)
-    }
-    .max(args.threads);
 
     let (sender, receiver) = crossbeam::channel::unbounded::<ResultsToPrint>();
     let writer_handle = std::thread::spawn(move || -> Result<()> {
@@ -126,21 +117,19 @@ fn main() {
         Ok(())
     });
 
-    let query_reader = BatchedSequenceReader::from_file(
-        query_file,
-        query_batch_size,
+    let mut query_reader = QueryBatchReader::new(
+        query_cbq,
+        args.query_batch_size,
+        &tree.encoding_data,
+        threads,
         Some(&checkpoint.processed_queries),
-    )
-    .unwrap_or_else(|e| {
-        utils::report_error(e, format!("Failed to open {}", query_file.display()));
-        exit(exitcode::NOINPUT);
-    });
+    );
 
     if let Err(e) = raxtax(
-        query_reader,
+        &mut query_reader,
         &tree,
-        &args.database_path,
-        args.reference_batch_size,
+        &ref_reader,
+        threads,
         &sender,
         settings,
         n_queries_remaining,
@@ -154,7 +143,7 @@ fn main() {
             );
             exit(exitcode::TEMPFAIL);
         }
-        utils::report_error(e, format!("Failed to parse {}", query_file.display()));
+        utils::report_error(e, "Classification failed");
         exit(exitcode::NOINPUT);
     }
 

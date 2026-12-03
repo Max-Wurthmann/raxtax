@@ -15,14 +15,13 @@ build = "build.rs"
 [dependencies]
 ahash = "0.8.11"
 anyhow = { version = "1.0.81", features = ["backtrace"] }
-bytecount = { version = "0.6.9", features = ["runtime-dispatch-simd"] }
+binseq = "0.11.0"
 clap = { version = "4.5.2", features = ["derive"] }
 clap-verbosity-flag = "2.2.0"
 core_affinity = "0.8.1"
 crossbeam = "0.8.4"
 env_logger = "0.11.3"
 exitcode = "1.1.2"
-flate2 = "1.0.28"
 indicatif = { version = "0.17.8", features = ["rayon"] }
 itertools = "0.12.1"
 log = "0.4.21"
@@ -39,6 +38,7 @@ chrono = "0.4.42"
 [dev-dependencies]
 criterion = "0.8"
 bitvec = "1.0.1"
+flate2 = "1.0.28"
 
 [[bench]]
 name = "count_sequences"

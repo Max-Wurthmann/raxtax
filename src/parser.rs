@@ -1,499 +1,573 @@
-use ahash::HashSet;
-use anyhow::{anyhow, bail, Context, Result};
-use flate2::read::GzDecoder;
-use indicatif::{ProgressBar, ProgressStyle};
-use log::{info, log_enabled, Level};
-use logging_timer::{time, timer};
-use rayon::prelude::*;
-use regex::Regex;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
-use std::{
-    fs::File,
-    io::{BufRead, BufReader, Read, Seek, SeekFrom},
-    path::{Path, PathBuf},
+
+use ahash::HashSet;
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use binseq::{cbq, BinseqRecord, ParallelProcessor, ParallelReader};
+use indicatif::{ProgressBar, ProgressStyle};
+use logging_timer::time;
+use regex::Regex;
+
+use crate::{
+    tree::Tree,
+    utils::{record_to_unique_minenc_canon_kmers_into, DisjointMutSlice, KMerEncodingData},
 };
 
-use crate::{tree::Tree, utils::KMerEncodingData};
-
 pub type LineageBinPair = (String, Option<String>);
-/// A sequence record: its label and its 4-bit-encoded sequence.
-#[derive(Debug, PartialEq, Eq)]
-pub struct LabeledSequence {
-    pub label: String,
-    pub sequence: Vec<u8>,
+
+const MIN_CBQ_FILE_LEN: usize =
+    size_of::<cbq::FileHeader>() + size_of::<cbq::IndexHeader>() + size_of::<cbq::IndexFooter>();
+
+fn non_cbq_error_message(path: &Path) -> String {
+    format!(
+        "Input file '{}' is not in BINSEQ CBQ (.cbq) format. \
+         raxtax requires .cbq input files; please convert your files using \
+         ArcInstitute/bqtools (https://github.com/ArcInstitute/bqtools), \
+         e.g. `bqtools encode <input> -o <output.cbq>`.",
+        path.display()
+    )
 }
 
-fn map_dna_char(ch: char) -> u8 {
-    let a: u8 = 0b0001;
-    let c: u8 = 0b0010;
-    let g: u8 = 0b0100;
-    let t: u8 = 0b1000;
-    match ch.to_ascii_uppercase() {
-        'A' => a,
-        'C' => c,
-        'G' => g,
-        'T' => t,
-        'W' => a | t,
-        'S' => c | g,
-        'M' => a | c,
-        'K' => g | t,
-        'R' => a | g,
-        'Y' => c | t,
-        'B' => c | g | t,
-        'D' => a | g | t,
-        'H' => a | c | t,
-        'V' => a | c | g,
-        'N' => a | c | g | t,
-        _ => panic!("Unexpected character: {ch}"),
+/// Opens and validates a `.cbq` file as a memory-mapped [`cbq::MmapReader`].
+/// Returns a descriptive error pointing to `ArcInstitute/bqtools` if non-CBQ input is detected.
+pub fn open_cbq_file(path: &Path) -> Result<cbq::MmapReader> {
+    let mut file =
+        File::open(path).with_context(|| format!("Failed to open '{}'", path.display()))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("Failed to read metadata of '{}'", path.display()))?;
+    if !metadata.is_file() {
+        bail!("'{}' is not a regular file", path.display());
+    }
+
+    let mut magic = [0_u8; cbq::FILE_MAGIC.len()];
+    match file.read_exact(&mut magic) {
+        Ok(()) if &magic == cbq::FILE_MAGIC => {}
+        Ok(()) => bail!("{}", non_cbq_error_message(path)),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            bail!("{}", non_cbq_error_message(path));
+        }
+        Err(e) => return Err(e).with_context(|| format!("Failed to read '{}'", path.display())),
+    }
+
+    let file_len = metadata.len();
+    if file_len < MIN_CBQ_FILE_LEN as u64 {
+        bail!("Truncated or corrupted CBQ file '{}'", path.display());
+    }
+
+    // Validate IndexFooter and IndexHeader bounds before MmapReader::new, which otherwise
+    // performs unchecked `footer_start - index_footer.bytes as usize` subtraction.
+    let footer_offset = file_len - size_of::<cbq::IndexFooter>() as u64;
+    file.seek(SeekFrom::Start(footer_offset))
+        .with_context(|| format!("Failed to seek in '{}'", path.display()))?;
+    let mut footer_buf = [0_u8; size_of::<cbq::IndexFooter>()];
+    file.read_exact(&mut footer_buf)
+        .with_context(|| format!("Failed to read CBQ index footer of '{}'", path.display()))?;
+    cbq::IndexFooter::from_bytes(&footer_buf)
+        .with_context(|| format!("Truncated or corrupted CBQ file '{}'", path.display()))?;
+    let z_index_bytes = u64::from_ne_bytes(footer_buf[..8].try_into().unwrap());
+    let max_z_index_bytes = file_len - MIN_CBQ_FILE_LEN as u64;
+    ensure!(
+        z_index_bytes <= max_z_index_bytes && usize::try_from(z_index_bytes).is_ok(),
+        "Truncated or corrupted CBQ file '{}': invalid index size",
+        path.display()
+    );
+
+    let index_header_offset = footer_offset - z_index_bytes - size_of::<cbq::IndexHeader>() as u64;
+    file.seek(SeekFrom::Start(index_header_offset))
+        .with_context(|| format!("Failed to seek in '{}'", path.display()))?;
+    let mut iheader_buf = [0_u8; size_of::<cbq::IndexHeader>()];
+    file.read_exact(&mut iheader_buf)
+        .with_context(|| format!("Failed to read CBQ index header of '{}'", path.display()))?;
+    cbq::IndexHeader::from_bytes(&iheader_buf)
+        .with_context(|| format!("Truncated or corrupted CBQ file '{}'", path.display()))?;
+    let iheader_z_bytes = u64::from_ne_bytes(iheader_buf[16..24].try_into().unwrap());
+    ensure!(
+        iheader_z_bytes == z_index_bytes,
+        "Truncated or corrupted CBQ file '{}': mismatched index header/footer sizes",
+        path.display()
+    );
+
+    let reader = cbq::MmapReader::new(path)
+        .with_context(|| format!("Failed to read CBQ file '{}'", path.display()))?;
+
+    // Validate block index entries so corrupted offsets/counts fail cleanly instead of panicking
+    // inside worker threads during block loading.
+    const { assert!(size_of::<cbq::BlockRange>() == 16) };
+    let mut min_next_offset = size_of::<cbq::FileHeader>() as u64;
+    let mut prev_records = 0_u64;
+    for chunk in reader.index().as_bytes().as_chunks::<16>().0 {
+        let offset = u64::from_ne_bytes(chunk[..8].try_into().unwrap());
+        let cumulative_records = u64::from_ne_bytes(chunk[8..16].try_into().unwrap());
+        let Some(after_header) = offset.checked_add(size_of::<cbq::BlockHeader>() as u64) else {
+            bail!(
+                "Truncated or corrupted CBQ file '{}': block offset overflow",
+                path.display()
+            );
+        };
+        ensure!(
+            offset >= min_next_offset
+                && after_header <= index_header_offset
+                && cumulative_records >= prev_records
+                && usize::try_from(cumulative_records).is_ok(),
+            "Truncated or corrupted CBQ file '{}': invalid block index entry",
+            path.display()
+        );
+        min_next_offset = after_header;
+        prev_records = cumulative_records;
+    }
+
+    Ok(reader)
+}
+
+/// Opens a reference database `.cbq` file and verifies that it is non-empty and stores sequence
+/// headers (required for `tax=<lineage>;` annotations).
+pub fn open_reference_cbq_file(path: &Path) -> Result<cbq::MmapReader> {
+    let reader = open_cbq_file(path)?;
+    if reader.num_records() == 0 {
+        bail!(
+            "Reference CBQ file '{}' contains no sequences",
+            path.display()
+        );
+    }
+    ensure!(
+        reader.header().has_headers(),
+        "Reference CBQ file '{}' was encoded without sequence headers, which are required for \
+         'tax=<lineage>;' annotations. Re-encode with headers enabled using ArcInstitute/bqtools \
+         (https://github.com/ArcInstitute/bqtools).",
+        path.display()
+    );
+    Ok(reader)
+}
+
+#[derive(Clone)]
+struct RefTaxonomyProcessor<'a> {
+    regex: Regex,
+    slots: DisjointMutSlice<'a, Option<LineageBinPair>>,
+    pb: &'a ProgressBar,
+    batch_count: u64,
+}
+
+impl ParallelProcessor for RefTaxonomyProcessor<'_> {
+    fn process_record<R: BinseqRecord>(&mut self, record: R) -> binseq::Result<()> {
+        let idx = record.index() as usize;
+        let label = std::str::from_utf8(record.sheader())?.trim();
+        let caps = self.regex.captures(label).with_context(|| {
+            format!("Unexpected taxonomical annotation detected in label {label}")
+        })?;
+        let lineage = caps
+            .get(1)
+            .with_context(|| format!("No taxonomic string found in label {label}"))?
+            .as_str()
+            .to_owned();
+        let bin = caps.get(2).map(|bin| bin.as_str().to_owned());
+
+        let slot = self.slots.claim_mut(idx)?;
+        *slot = Some((lineage, bin));
+        self.batch_count += 1;
+        Ok(())
+    }
+
+    fn on_batch_complete(&mut self) -> binseq::Result<()> {
+        if self.batch_count > 0 {
+            self.pb.inc(self.batch_count);
+            self.batch_count = 0;
+        }
+        Ok(())
+    }
+
+    fn on_thread_complete(&mut self) -> binseq::Result<()> {
+        if self.batch_count > 0 {
+            self.pb.inc(self.batch_count);
+            self.batch_count = 0;
+        }
+        Ok(())
     }
 }
 
-/// Parses the labels of a reference FASTA or FASTQ file into the taxonomy [`Tree`].
-/// The sequences themselves are discarded here; they are streamed in batches during
-/// classification (see [`crate::raxtax::raxtax`]). Returns an error if there are issues
-/// reading the file.
+/// Parses the headers of a reference `.cbq` file in parallel into the taxonomy [`Tree`].
 #[time("info", "Parsing Reference Lineage Tree")]
 pub fn parse_reference_taxonomy(
+    reader: &cbq::MmapReader,
     sequence_path: &Path,
     encoding_data: KMerEncodingData,
-    n_references: usize,
+    threads: usize,
 ) -> Result<Tree> {
-    let records = SequenceReader::from_file(sequence_path)?;
-    parse_reference_labels(records, encoding_data, n_references)
-}
-
-/// Consumes a [`SequenceReader`] of labeled reference sequences, splits each
-/// label's `tax=<lineage>;<bin>?` annotation off and builds the resulting
-/// `Tree`.
-fn parse_reference_labels(
-    records: SequenceReader,
-    encoding_data: KMerEncodingData,
-    n_references: usize,
-) -> Result<Tree> {
-    let regex = Regex::new(r"tax=([^;]+);([^;]+)*")?;
-    let labels: Vec<LineageBinPair> = {
-        let pb = if cfg!(test) {
-            ProgressBar::hidden()
-        } else {
-            ProgressBar::new(n_references as u64)
-                .with_style(
-                    ProgressStyle::with_template(
-                        "[{elapsed_precise}] {bar:80.cyan/blue} {pos:>7}/{len:7}[ETA:{eta}] {msg}",
-                    )
-                    .unwrap()
-                    .progress_chars("##-"),
-                )
-                .with_message("Parsing Reference Lineage Tree...")
-        };
-        pb.enable_steady_tick(Duration::from_millis(100));
-
-        let mut labels: Vec<LineageBinPair> = Vec::new();
-        for record in records {
-            let label = record?.label;
-            let caps = regex.captures(&label).context(format!(
-                "Unexpected taxonomical annotation detected in label {label}"
-            ))?;
-            let lineage = caps
-                .get(1)
-                .context(format!("No taxonomic string found in label {label}"))?
-                .as_str()
-                .to_owned();
-            let bin = caps.get(2).map(|bin| bin.as_str().to_owned());
-            labels.push((lineage, bin));
-            pb.inc(1);
-        }
-        pb.finish_and_clear();
-        labels
-    };
-    if labels.is_empty() {
-        bail!("File is empty")
+    let n_references = reader.num_records();
+    if n_references == 0 {
+        bail!(
+            "Reference CBQ file '{}' contains no sequences",
+            sequence_path.display()
+        );
     }
+    ensure!(
+        reader.header().has_headers(),
+        "Reference CBQ file '{}' was encoded without sequence headers, which are required for \
+         'tax=<lineage>;' annotations. Re-encode with headers enabled using ArcInstitute/bqtools \
+         (https://github.com/ArcInstitute/bqtools).",
+        sequence_path.display()
+    );
+
+    let regex = Regex::new(r"tax=([^;]+);([^;]+)*")?;
+    let pb = if cfg!(test) {
+        ProgressBar::hidden()
+    } else {
+        ProgressBar::new(n_references as u64)
+            .with_style(
+                ProgressStyle::with_template(
+                    "[{elapsed_precise}] {bar:80.cyan/blue} {pos:>7}/{len:7}[ETA:{eta}] {msg}",
+                )
+                .unwrap()
+                .progress_chars("##-"),
+            )
+            .with_message("Parsing Reference Lineage Tree...")
+    };
+    pb.enable_steady_tick(Duration::from_millis(100));
+
+    let mut slots: Vec<Option<LineageBinPair>> = vec![None; n_references];
+    let mut claimed: Vec<AtomicBool> = (0..n_references).map(|_| AtomicBool::new(false)).collect();
+    {
+        let disjoint_slots = DisjointMutSlice::new(&mut slots, &mut claimed);
+        let processor = RefTaxonomyProcessor {
+            regex,
+            slots: disjoint_slots,
+            pb: &pb,
+            batch_count: 0,
+        };
+        reader.clone().process_parallel(processor, threads)?;
+    }
+    pb.finish_and_clear();
+
+    let labels: Vec<LineageBinPair> = slots
+        .into_iter()
+        .enumerate()
+        .map(|(i, slot)| {
+            slot.ok_or_else(|| {
+                anyhow!(
+                    "Missing reference record at index {i} in '{}'",
+                    sequence_path.display()
+                )
+            })
+        })
+        .collect::<Result<_>>()?;
+
     Tree::new(labels, encoding_data)
 }
 
-/// Streams labeled sequences out of a FASTA file, record by record.
-pub struct FastaSequenceReader {
-    reader: Box<dyn BufRead + Send>,
-    next_header: Option<String>,
-    line: String,
+/// A query record in the current batch: its label and its sorted, deduplicated canonical k-mers.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct QueryRecord {
+    pub label: String,
+    pub kmers: Vec<u32>,
+    kept: bool,
 }
 
-impl FastaSequenceReader {
-    pub fn new(reader: Box<dyn BufRead + Send>) -> Self {
-        FastaSequenceReader {
-            reader,
-            next_header: None,
-            line: String::new(),
-        }
-    }
-
-    /// Advances `self.line` to the next non-empty, non-comment line.
-    /// Returns `Ok(Some(()))` when such a line was found, `Ok(None)` on EOF.
-    fn read_next_line(&mut self) -> Result<Option<()>> {
-        loop {
-            self.line.clear();
-            if self.reader.read_line(&mut self.line)? == 0 {
-                return Ok(None);
-            }
-            let trimmed = self.line.trim();
-            if trimmed.is_empty() || trimmed.starts_with(';') {
-                continue;
-            }
-            return Ok(Some(()));
+impl QueryRecord {
+    pub fn new(label: String, kmers: Vec<u32>) -> Self {
+        Self {
+            label,
+            kmers,
+            kept: true,
         }
     }
 }
 
-impl Iterator for FastaSequenceReader {
-    type Item = Result<LabeledSequence>;
+/// Reusable buffer of query records for one query batch. Inner `String` and `Vec<u32>` capacities
+/// are retained across [`QueryBatchReader::next_batch`] calls to avoid reallocations.
+#[derive(Debug, Default)]
+pub struct QueryBatch {
+    records: Vec<QueryRecord>,
+    len: usize,
+}
 
-    fn next(&mut self) -> Option<Self::Item> {
-        let label = match self.next_header.take() {
-            Some(label) => label,
-            None => match self.read_next_line() {
-                Ok(Some(())) => match self.line.trim().strip_prefix('>') {
-                    Some(label) => label.to_string(),
-                    None => return Some(Err(anyhow!("Not a valid FASTA file"))),
-                },
-                Ok(None) => return None,
-                Err(e) => return Some(Err(e)),
-            },
-        };
-        let mut sequence = Vec::new();
-        loop {
-            match self.read_next_line() {
-                Ok(Some(())) => {}
-                Ok(None) => break,
-                Err(e) => return Some(Err(e)),
-            }
-            let trimmed = self.line.trim();
-            if let Some(next_label) = trimmed.strip_prefix('>') {
-                self.next_header = Some(next_label.to_string());
-                break;
-            }
-            sequence.extend(trimmed.chars().map(|c| -> u8 { map_dna_char(c) }));
-        }
-        Some(Ok(LabeledSequence { label, sequence }))
+impl QueryBatch {
+    pub fn new() -> Self {
+        Self::default()
     }
-}
 
-/// Streams labeled sequences out of a FASTQ file, record by record.
-/// Each record is expected to span exactly four lines (header, sequence,
-/// `+` separator, quality), which covers the near-universal single-line
-/// FASTQ convention produced by sequencers and downstream tools.
-pub struct FastqSequenceReader {
-    reader: Box<dyn BufRead + Send>,
-    header: String,
-    sequence_line: String,
-    plus_line: String,
-    quality_line: String,
-}
-
-impl FastqSequenceReader {
-    pub fn new(reader: Box<dyn BufRead + Send>) -> Self {
-        FastqSequenceReader {
-            reader,
-            header: String::new(),
-            sequence_line: String::new(),
-            plus_line: String::new(),
-            quality_line: String::new(),
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            records: Vec::with_capacity(cap),
+            len: 0,
         }
     }
 
-    fn read_line(reader: &mut dyn BufRead, line: &mut String) -> Result<Option<()>> {
-        line.clear();
-        match reader.read_line(line) {
-            Err(e) => Err(e.into()),
-            Ok(0) => Ok(None),
-            Ok(_) => Ok(Some(())),
-        }
+    pub fn as_slice(&self) -> &[QueryRecord] {
+        &self.records[..self.len]
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
     }
 }
 
-impl Iterator for FastqSequenceReader {
-    type Item = Result<LabeledSequence>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match Self::read_line(&mut *self.reader, &mut self.header) {
-            Err(e) => return Some(Err(e)),
-            Ok(None) => return None,
-            Ok(Some(())) => {}
-        }
-
-        for line in [
-            &mut self.sequence_line,
-            &mut self.plus_line,
-            &mut self.quality_line,
-        ] {
-            match Self::read_line(&mut *self.reader, line) {
-                Err(e) => return Some(Err(e)),
-                Ok(None) => {
-                    return Some(Err(anyhow!(
-                        "Unexpected EOF reached while reading FASTQ file"
-                    )))
-                }
-                Ok(Some(())) => {}
-            }
-        }
-
-        let Some(label) = self.header.trim().strip_prefix('@') else {
-            return Some(Err(anyhow!("Not a valid FASTQ file")));
-        };
-
-        let Some(_) = self.plus_line.trim().strip_prefix('+') else {
-            return Some(Err(anyhow!("Not a valid FASTQ file")));
-        };
-
-        let sequence = self
-            .sequence_line
-            .trim()
-            .chars()
-            .map(|c| -> u8 { map_dna_char(c) })
-            .collect();
-
-        Some(Ok(LabeledSequence {
-            label: label.to_string(),
-            sequence,
-        }))
-    }
-}
-
-/// Either a FASTA or FASTQ record reader. Statically dispatches `Iterator::next`
-/// to whichever [`SequenceReader::from_file`] picked, avoiding the heap
-/// allocation and dynamic dispatch of a `Box<dyn Iterator>`.
-pub enum SequenceReader {
-    Fasta(FastaSequenceReader),
-    Fastq(FastqSequenceReader),
-}
-
-impl SequenceReader {
-    /// Opens `path` (transparently decompressing `.gz`/`.gzip` files) and
-    /// picks a FASTA or FASTQ record reader based on the file extension
-    /// (`.fastq`/`.fq` are identified as FASTQ, everything else defaults to FASTA).
-    pub fn from_file(path: &Path) -> Result<Self> {
-        let (format, gzipped) = classify_file(path);
-        match format {
-            FileFormat::Fastq => Ok(SequenceReader::Fastq(FastqSequenceReader::new(get_reader(
-                path, gzipped,
-            )?))),
-            FileFormat::Fasta => Ok(SequenceReader::Fasta(FastaSequenceReader::new(get_reader(
-                path, gzipped,
-            )?))),
-        }
-    }
-}
-
-impl Iterator for SequenceReader {
-    type Item = Result<LabeledSequence>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            SequenceReader::Fasta(reader) => reader.next(),
-            SequenceReader::Fastq(reader) => reader.next(),
-        }
-    }
-}
-
-/// Batches labeled sequences from an underlying iterator into fixed-size
-/// batches, skipping any sequences whose labels are in `seq_to_skip`.
-pub struct BatchedSequenceReader<'a> {
-    inner: SequenceReader,
-    batch_size: usize,
+#[derive(Clone)]
+struct QueryBatchProcessor<'a> {
+    range_start: usize,
+    encoding_data: &'a KMerEncodingData,
     seq_to_skip: Option<&'a HashSet<String>>,
+    slots: DisjointMutSlice<'a, QueryRecord>,
 }
 
-impl<'a> BatchedSequenceReader<'a> {
-    /// Opens `path` (transparently decompressing `.gz`/`.gzip` files) and
-    /// picks a FASTA or FASTQ record reader based on the file extension
-    /// (`.fastq`/`.fq` are identified as FASTQ, everything else defaults to FASTA).
-    /// Also batches the records into fixed sizes and ingores any sequences whose labels are in
-    /// `seq_to_skip`.
+impl ParallelProcessor for QueryBatchProcessor<'_> {
+    fn process_record<R: BinseqRecord>(&mut self, record: R) -> binseq::Result<()> {
+        let global_idx = record.index() as usize;
+        let local_idx = global_idx.checked_sub(self.range_start).with_context(|| {
+            format!(
+                "CBQ record index {global_idx} precedes requested range start {}",
+                self.range_start
+            )
+        })?;
+        let label = std::str::from_utf8(record.sheader())?.trim();
+
+        let slot = self.slots.claim_mut(local_idx)?;
+        if self
+            .seq_to_skip
+            .is_some_and(|skip| !skip.is_empty() && skip.contains(label))
+        {
+            slot.kept = false;
+            return Ok(());
+        }
+
+        slot.kept = true;
+        slot.label.clear();
+        slot.label.push_str(label);
+        record_to_unique_minenc_canon_kmers_into(&record, self.encoding_data, &mut slot.kmers);
+        Ok(())
+    }
+}
+
+/// Streams batches of queries from a `.cbq` file in parallel, extracting unique canonical k-mers
+/// directly from `binseq` records (uniting both mates for paired-end `.cbq` files) and skipping
+/// any labels present in `seq_to_skip`.
+pub struct QueryBatchReader<'a> {
+    reader: cbq::MmapReader,
+    total_records: usize,
+    cursor: usize,
+    batch_size: usize,
+    encoding_data: &'a KMerEncodingData,
+    threads: usize,
+    seq_to_skip: Option<&'a HashSet<String>>,
+    claimed: Vec<AtomicBool>,
+}
+
+impl<'a> QueryBatchReader<'a> {
+    pub fn new(
+        reader: cbq::MmapReader,
+        batch_size: usize,
+        encoding_data: &'a KMerEncodingData,
+        threads: usize,
+        seq_to_skip: Option<&'a HashSet<String>>,
+    ) -> Self {
+        let total_records = reader.num_records();
+        let effective_batch_size = if batch_size == 0 {
+            total_records.max(1)
+        } else {
+            batch_size.min(total_records.max(1))
+        };
+        Self {
+            reader,
+            total_records,
+            cursor: 0,
+            batch_size: effective_batch_size,
+            encoding_data,
+            threads,
+            seq_to_skip,
+            claimed: Vec::new(),
+        }
+    }
+
     pub fn from_file(
         path: &Path,
         batch_size: usize,
+        encoding_data: &'a KMerEncodingData,
+        threads: usize,
         seq_to_skip: Option<&'a HashSet<String>>,
     ) -> Result<Self> {
-        let inner = SequenceReader::from_file(path)?;
-        Ok(BatchedSequenceReader::new(inner, batch_size, seq_to_skip))
-    }
-
-    pub fn new(
-        inner: SequenceReader,
-        batch_size: usize,
-        seq_to_skip: Option<&'a HashSet<String>>,
-    ) -> Self {
-        BatchedSequenceReader {
-            inner,
+        let reader = open_cbq_file(path)?;
+        Ok(Self::new(
+            reader,
             batch_size,
+            encoding_data,
+            threads,
             seq_to_skip,
-        }
+        ))
     }
-}
 
-impl<'a> Iterator for BatchedSequenceReader<'a> {
-    type Item = Result<Vec<LabeledSequence>>;
+    pub fn batch_size(&self) -> usize {
+        self.batch_size
+    }
 
-    /// Reads and returns up to `batch_size` queries. Returns `None` once the
-    /// underlying iterator has been fully consumed.
-    fn next(&mut self) -> Option<Self::Item> {
-        let mut batch = Vec::with_capacity(self.batch_size);
-        while batch.len() < self.batch_size {
-            match self.inner.next() {
-                Some(Ok(record)) => {
-                    let skip = self
-                        .seq_to_skip
-                        .is_some_and(|skip| skip.contains(&record.label));
-                    if !skip {
-                        batch.push(record);
+    /// Populates `batch` with up to `self.batch_size` unprocessed queries, reusing `batch`'s
+    /// allocations. Returns `Ok(true)` if at least one query was read, or `Ok(false)` at EOF.
+    pub fn next_batch(&mut self, batch: &mut QueryBatch) -> Result<bool> {
+        let mut filled = 0_usize;
+        let has_skip = self.seq_to_skip.is_some_and(|skip| !skip.is_empty());
+
+        while filled < self.batch_size && self.cursor < self.total_records {
+            let needed = self.batch_size - filled;
+            let chunk_start = self.cursor;
+            let chunk_end = (chunk_start + needed).min(self.total_records);
+            let chunk_len = chunk_end - chunk_start;
+
+            if batch.records.len() < filled + chunk_len {
+                batch
+                    .records
+                    .resize_with(filled + chunk_len, QueryRecord::default);
+            }
+            if self.claimed.len() < chunk_len {
+                self.claimed
+                    .resize_with(chunk_len, || AtomicBool::new(false));
+            }
+
+            {
+                let target_slice = &mut batch.records[filled..filled + chunk_len];
+                let slots = DisjointMutSlice::new(target_slice, &mut self.claimed);
+                let processor = QueryBatchProcessor {
+                    range_start: chunk_start,
+                    encoding_data: self.encoding_data,
+                    seq_to_skip: self.seq_to_skip,
+                    slots,
+                };
+                self.reader.clone().process_parallel_range(
+                    processor,
+                    self.threads,
+                    chunk_start..chunk_end,
+                )?;
+            }
+
+            if let Some(missing_offset) = self.claimed[..chunk_len]
+                .iter_mut()
+                .position(|flag| !*flag.get_mut())
+            {
+                bail!(
+                    "Corrupted CBQ file: missing record at index {}",
+                    chunk_start + missing_offset
+                );
+            }
+
+            self.cursor = chunk_end;
+
+            if has_skip {
+                let filled_before = filled;
+                for i in 0..chunk_len {
+                    let src_idx = filled_before + i;
+                    if batch.records[src_idx].kept {
+                        if filled != src_idx {
+                            batch.records.swap(filled, src_idx);
+                        }
+                        filled += 1;
                     }
                 }
-                Some(Err(e)) => return Some(Err(e)),
-                None => break,
+            } else {
+                filled += chunk_len;
             }
         }
-        if batch.is_empty() {
-            None
-        } else {
-            Some(Ok(batch))
-        }
+
+        batch.len = filled;
+        Ok(filled > 0)
     }
-}
-
-#[derive(Clone, Copy)]
-enum FileFormat {
-    Fasta,
-    Fastq,
-}
-
-fn extension_lowercase(path: &Path) -> String {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-}
-
-/// Classifies `path` by its extension, transparently looking through a
-/// trailing `.gz`/`.gzip` to the format extension underneath
-/// (`.fastq`/`.fq`, or anything else defaulting to FASTA).
-/// Returns the format plus whether the file is gzip-compressed.
-fn classify_file(path: &Path) -> (FileFormat, bool) {
-    let ext = extension_lowercase(path);
-    let (ext, gzipped) = match ext.as_str() {
-        "gz" | "gzip" => (
-            path.file_stem()
-                .map(PathBuf::from)
-                .map(|stem| extension_lowercase(&stem))
-                .unwrap_or_default(),
-            true,
-        ),
-        _ => (ext, false),
-    };
-    let format = match ext.as_str() {
-        "fasta" | "fa" | "fna" | "faa" => FileFormat::Fasta,
-        "fastq" | "fq" => FileFormat::Fastq,
-        _ => {
-            if log_enabled!(Level::Info) {
-                eprintln!("[INFO ] Unrecognized file extension .{ext}, attempting to parse as FASTA file...");
-                info!("Unrecognized file extension .{ext}, attempting to parse as FASTA file...");
-            }
-            FileFormat::Fasta
-        }
-    };
-    (format, gzipped)
-}
-
-fn get_reader(path: &Path, gzipped: bool) -> Result<Box<dyn BufRead + Send>> {
-    let file = File::open(path)?;
-    if gzipped {
-        Ok(Box::new(BufReader::new(GzDecoder::new(file))))
-    } else {
-        Ok(Box::new(BufReader::new(file)))
-    }
-}
-
-/// Counts occurrences of `target` in `reader`, scanning in large buffered
-/// chunks with SIMD-accelerated counting (mirrors the `linecount` crate's
-/// `count_lines`, generalized to an arbitrary byte).
-fn count_chars_in_file<R: BufRead>(mut reader: R, target: u8) -> Result<usize> {
-    let mut count = 0;
-    loop {
-        let buf = reader.fill_buf()?;
-        if buf.is_empty() {
-            break;
-        }
-        count += bytecount::count(buf, target);
-        let len = buf.len();
-        reader.consume(len);
-    }
-    Ok(count)
-}
-
-/// Quickly estimates the number of sequences (records) in a FASTA/FASTQ file.
-/// Transparently handles `.gz`/`.gzip` compression. Plain (uncompressed) files are scanned in
-/// parallel across the rayon thread pool while gzipped files are scanned sequentially.
-pub fn count_sequences_in_file(path: &Path) -> Result<usize> {
-    let _tmr = timer!(Level::Debug; "counting sequences", "in {}", path.display());
-
-    let (format, gzipped) = classify_file(path);
-    let (target, divisor) = match format {
-        FileFormat::Fasta => (b'>', 1),
-        // FASTQ records span 4 lines each, so we count newlines and divide by 4.
-        FileFormat::Fastq => (b'\n', 4),
-    };
-
-    let count = if gzipped {
-        count_chars_in_file(get_reader(path, true)?, target)?
-    } else {
-        let file_len = std::fs::metadata(path)?.len();
-        let n_chunks = rayon::current_num_threads()
-            .min(file_len.max(1) as usize)
-            .max(1);
-
-        (0..n_chunks)
-            .into_par_iter()
-            .map(|i| -> Result<usize> {
-                let start = file_len * i as u64 / n_chunks as u64;
-                let end = file_len * (i + 1) as u64 / n_chunks as u64;
-                let mut file = File::open(path)?;
-                file.seek(SeekFrom::Start(start))?;
-                count_chars_in_file(BufReader::new(file.take(end - start)), target)
-            })
-            .try_reduce(|| 0, |a, b| Ok(a + b))?
-    };
-
-    Ok(count / divisor)
 }
 
 #[cfg(test)]
-mod tests {
-    use ahash::{HashSet, HashSetExt};
+pub(crate) mod tests {
+    use std::path::Path;
 
+    use ahash::{HashSet, HashSetExt};
+    use binseq::cbq::{ColumnarBlockWriter, FileHeaderBuilder};
+    use binseq::write::{BinseqWriterBuilder, Format};
+    use binseq::SequencingRecordBuilder;
     use itertools::Itertools;
 
-    use crate::tree::{KMerMap, Tree};
-    use crate::utils::{encode, reverse_complement, KMerEncodingData};
-
-    use std::io::{Cursor, Write};
-
     use super::{
-        count_chars_in_file, count_sequences_in_file, parse_reference_labels,
-        parse_reference_taxonomy, BatchedSequenceReader, FastaSequenceReader, FastqSequenceReader,
-        LabeledSequence, SequenceReader,
+        open_cbq_file, open_reference_cbq_file, parse_reference_taxonomy, QueryBatch,
+        QueryBatchReader, QueryRecord,
+    };
+    use crate::tree::{KMerMap, Tree};
+    use crate::utils::{
+        encode, reverse_complement, seq_to_unique_minenc_canon_kmers, KMerEncodingData,
     };
 
-    /// Parses `fasta_str` into the taxonomy and a k-mer map over all of its sequences.
-    pub(crate) fn tree_and_kmer_map(fasta_str: &'static str, k: u32) -> (Tree, KMerMap) {
-        let records =
-            || SequenceReader::Fasta(FastaSequenceReader::new(Box::new(Cursor::new(fasta_str))));
-        let tree = parse_reference_labels(records(), KMerEncodingData::new(k).unwrap(), 0).unwrap();
-        let sequences: Vec<LabeledSequence> = records().try_collect().unwrap();
+    pub(crate) fn write_unpaired_cbq(
+        path: &Path,
+        records: &[(&str, &[u8])],
+        with_headers: bool,
+        block_size: usize,
+    ) {
+        let header = FileHeaderBuilder::new()
+            .paired(false)
+            .headers(with_headers)
+            .qualities(false)
+            .flags(false)
+            .block_size(block_size)
+            .build();
+        let file = std::fs::File::create(path).unwrap();
+        let mut writer = ColumnarBlockWriter::new(file, header).unwrap();
+        for &(label, seq) in records {
+            let mut builder = SequencingRecordBuilder::default().s_seq(seq);
+            if with_headers {
+                builder = builder.s_header(label.as_bytes());
+            }
+            writer.push(builder.build().unwrap()).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    pub(crate) fn write_paired_cbq(
+        path: &Path,
+        records: &[(&str, &[u8], &[u8])],
+        block_size: usize,
+    ) {
+        let header = FileHeaderBuilder::new()
+            .paired(true)
+            .headers(true)
+            .qualities(false)
+            .flags(false)
+            .block_size(block_size)
+            .build();
+        let file = std::fs::File::create(path).unwrap();
+        let mut writer = ColumnarBlockWriter::new(file, header).unwrap();
+        for &(label, sseq, xseq) in records {
+            let rec = SequencingRecordBuilder::default()
+                .s_header(label.as_bytes())
+                .x_header(label.as_bytes())
+                .s_seq(sseq)
+                .x_seq(xseq)
+                .build()
+                .unwrap();
+            writer.push(rec).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    fn tree_and_query_kmer_map(records: &[(&str, &[u8])], k: u32, path: &Path) -> (Tree, KMerMap) {
+        write_unpaired_cbq(path, records, true, 1 << 16);
+        let reader = open_reference_cbq_file(path).unwrap();
+        let encoding_data = KMerEncodingData::new(k).unwrap();
+        let tree = parse_reference_taxonomy(&reader, path, encoding_data, 2).unwrap();
+        let query_records = records
+            .iter()
+            .map(|&(label, seq)| {
+                QueryRecord::new(
+                    label.to_string(),
+                    seq_to_unique_minenc_canon_kmers(seq, &tree.encoding_data),
+                )
+            })
+            .collect_vec();
         let mut kmer_map = KMerMap::new(&tree.encoding_data);
-        kmer_map.rebuild(&sequences, 0, &tree);
+        kmer_map.rebuild(&query_records);
         (tree, kmer_map)
     }
 
     #[test]
-    fn test_str_parser() {
+    fn test_cbq_taxonomy_and_kmer_map() {
         let minenc_8mer = |kmer| {
             encode(
                 kmer,
@@ -501,26 +575,38 @@ mod tests {
                 &KMerEncodingData::new(8).unwrap(),
             ) as usize
         };
-        let fasta_str = r">Badabing|Badabum;tax=p:Phylum1,c:Class1,o:Order1,f:Family1,g:Genus1,s:Species1;
-AAACCCTTTGGGA
->Badabing|Badabum;tax=p:Phylum1,c:Class1,o:Order1,f:Family1,g:Genus1,s:Species2;
-ATACGCTTTGGGA
->Badabing|Badabum;tax=p:Phylum1,c:Class1,o:Order4,f:Family5,g:Genus2,s:Species3;
-ATCCGCTATGGGA
->Badabing|Badabum;tax=p:Phylum1,c:Class2,o:Order2,f:Family3,g:Genus3,s:Species6;
-ATACGCTTTGCGT
->Badabing|Badabum;tax=p:Phylum1,c:Class1,o:Order1,f:Family1,g:Genus1,s:Species2;
-GTGCGCTATGCGA
->Badabing|Badabum;tax=p:Phylum2,c:Class3,o:Order3,f:Family4,g:Genus4,s:Species5;
-ATACGCTTTGCGT";
+        let records: &[(&str, &[u8])] = &[
+            (
+                "Badabing|Badabum;tax=p:Phylum1,c:Class1,o:Order1,f:Family1,g:Genus1,s:Species1;",
+                b"AAACCCTTTGGGA",
+            ),
+            (
+                "Badabing|Badabum;tax=p:Phylum1,c:Class1,o:Order1,f:Family1,g:Genus1,s:Species2;",
+                b"ATACGCTTTGGGA",
+            ),
+            (
+                "Badabing|Badabum;tax=p:Phylum1,c:Class1,o:Order4,f:Family5,g:Genus2,s:Species3;",
+                b"ATCCGCTATGGGA",
+            ),
+            (
+                "Badabing|Badabum;tax=p:Phylum1,c:Class2,o:Order2,f:Family3,g:Genus3,s:Species6;",
+                b"ATACGCTTTGCGT",
+            ),
+            (
+                "Badabing|Badabum;tax=p:Phylum1,c:Class1,o:Order1,f:Family1,g:Genus1,s:Species2;",
+                b"GTGCGCTATGCGA",
+            ),
+            (
+                "Badabing|Badabum;tax=p:Phylum2,c:Class3,o:Order3,f:Family4,g:Genus4,s:Species5;",
+                b"ATACGCTTTGCGT",
+            ),
+        ];
 
-        let (tree, kmer_map) = tree_and_kmer_map(fasta_str, 8);
-        for k in 0..kmer_map.offsets.len() - 1 {
-            let v = kmer_map.kmer_row(k);
-            if !v.is_empty() {
-                println!("{k:b}:\n {v:?}");
-            }
-        }
+        let path = std::env::temp_dir().join("raxtax_test_cbq_taxonomy_and_kmer_map.cbq");
+        let (tree, kmer_map) = tree_and_query_kmer_map(records, 8, &path);
+        std::fs::remove_file(&path).unwrap();
+
+        // KMerMap now indexes query batch positions (0..6 in input order)
         assert_eq!(
             kmer_map
                 .kmer_row(minenc_8mer(0b0001_0101_1111_1110))
@@ -532,16 +618,15 @@ ATACGCTTTGCGT";
             kmer_map
                 .kmer_row(minenc_8mer(0b0000_1001_1011_0011))
                 .iter()
-                .sorted()
                 .collect_vec(),
-            &[&1, &4, &5]
+            &[&1, &3, &5]
         );
         assert_eq!(
             kmer_map
                 .kmer_row(minenc_8mer(0b0101_0011_0010_0110))
                 .iter()
                 .collect_vec(),
-            &[&3]
+            &[&2]
         );
         assert_eq!(tree.num_tips, 6);
         assert_eq!(
@@ -558,117 +643,6 @@ ATACGCTTTGCGT";
     }
 
     #[test]
-    fn test_query_parser() {
-        let skip = HashSet::new();
-        let fasta_str = r">label1
-AAACCCTTTGGGA";
-        let mut reader = BatchedSequenceReader::new(
-            SequenceReader::Fasta(FastaSequenceReader::new(Box::new(Cursor::new(fasta_str)))),
-            10,
-            Some(&skip),
-        );
-        let batch = reader.next().unwrap().unwrap();
-        let sequence = &batch[0].sequence;
-        assert_eq!(sequence, &[1, 1, 1, 2, 2, 2, 8, 8, 8, 4, 4, 4, 1]);
-
-        let fasta_str2 = r">label1
-ACGTWSMKRYBDHVN";
-        let mut reader2 = BatchedSequenceReader::new(
-            SequenceReader::Fasta(FastaSequenceReader::new(Box::new(Cursor::new(fasta_str2)))),
-            10,
-            Some(&skip),
-        );
-        let batch2 = reader2.next().unwrap().unwrap();
-        let sequence = &batch2[0].sequence;
-        assert_eq!(
-            sequence,
-            &[1, 2, 4, 8, 9, 6, 3, 12, 5, 10, 14, 13, 11, 7, 15]
-        );
-    }
-
-    #[test]
-    fn test_query_batch_reader_batches_and_skips() {
-        let fasta_str = ">q1\nAAAA\n>q2\nCCCC\n>q3\nGGGG\n>q4\nTTTT\n";
-        let mut skip = HashSet::new();
-        skip.insert("q2".to_string());
-        let mut reader = BatchedSequenceReader::new(
-            SequenceReader::Fasta(FastaSequenceReader::new(Box::new(Cursor::new(fasta_str)))),
-            2,
-            Some(&skip),
-        );
-
-        let batch1 = reader.next().unwrap().unwrap();
-        assert_eq!(
-            batch1.iter().map(|r| r.label.clone()).collect_vec(),
-            vec!["q1".to_string(), "q3".to_string()]
-        );
-
-        let batch2 = reader.next().unwrap().unwrap();
-        assert_eq!(
-            batch2.iter().map(|r| r.label.clone()).collect_vec(),
-            vec!["q4".to_string()]
-        );
-
-        let batch3 = reader.next();
-        assert!(batch3.is_none());
-    }
-
-    #[test]
-    fn test_fasta_sequence_reader_iterates_records() {
-        let fasta_str = ">q1\nAAAA\n>q2\nCCCC\n";
-        let mut reader = FastaSequenceReader::new(Box::new(Cursor::new(fasta_str)));
-        let LabeledSequence {
-            label: label1,
-            sequence: seq1,
-        } = reader.next().unwrap().unwrap();
-        assert_eq!(label1, "q1");
-        assert_eq!(seq1, &[1, 1, 1, 1]);
-        let LabeledSequence {
-            label: label2,
-            sequence: seq2,
-        } = reader.next().unwrap().unwrap();
-        assert_eq!(label2, "q2");
-        assert_eq!(seq2, &[2, 2, 2, 2]);
-        assert!(reader.next().is_none());
-    }
-
-    #[test]
-    fn test_fastq_sequence_reader_iterates_records() {
-        let fastq_str = "@q1\nAAAA\n+\nIIII\n@q2\nCCCC\n+q2\nIIII\n";
-        let mut reader = FastqSequenceReader::new(Box::new(Cursor::new(fastq_str)));
-        let LabeledSequence {
-            label: label1,
-            sequence: seq1,
-        } = reader.next().unwrap().unwrap();
-        assert_eq!(label1, "q1");
-        assert_eq!(seq1, &[1, 1, 1, 1]);
-        let LabeledSequence {
-            label: label2,
-            sequence: seq2,
-        } = reader.next().unwrap().unwrap();
-        assert_eq!(label2, "q2");
-        assert_eq!(seq2, &[2, 2, 2, 2]);
-        assert!(reader.next().is_none());
-    }
-
-    #[test]
-    fn test_batched_sequence_reader_over_fastq() {
-        let fastq_str = "@q1\nAAAA\n+\nIIII\n@q2\nCCCC\n+\nIIII\n";
-        let skip = HashSet::new();
-        let mut reader = BatchedSequenceReader::new(
-            SequenceReader::Fastq(FastqSequenceReader::new(Box::new(Cursor::new(fastq_str)))),
-            10,
-            Some(&skip),
-        );
-        let batch = reader.next().unwrap().unwrap();
-        assert_eq!(
-            batch.iter().map(|r| r.label.clone()).collect_vec(),
-            vec!["q1".to_string(), "q2".to_string()]
-        );
-        assert!(reader.next().is_none());
-    }
-
-    #[test]
     fn test_kmers() {
         let minenc_8mer = |kmer| {
             encode(
@@ -677,38 +651,38 @@ ACGTWSMKRYBDHVN";
                 &KMerEncodingData::new(8).unwrap(),
             ) as usize
         };
-        let fasta_str = r">Badabing|Badabum;tax=p:Phylum1,c:Class1,o:Order1,f:Family1,g:Genus1,s:Species1;
-AAACCCCGT
->Badabing|Badabum;tax=p:Phylum1,c:Class1,o:Order1,f:Family1,g:Genus1,s:Species1;
-TAACCCCGG
->Badabing|Badabum;tax=p:Phylum1,c:Class1,o:Order1,f:Family1,g:Genus2,s:Species3;
-TTTAAAACC
->Badabing|Badabum;tax=p:Phylum1,c:Class1,o:Order1,f:Family1,g:Genus2,s:Species3;
-TTTAAAACA
->Badabing|Badabum;tax=p:Phylum1,c:Class2,o:Order2,f:Family2,g:Genus3,s:Species4;
-AAACCCCGG";
-        /* reverse complements:
-         * 0: AAACCCCGT -> ACGGGGTTT
-         * 1: TAACCCCGG -> CCGGGGTTA
-         * 2: TTTAAAACC -> GGTTTTAAA
-         * 3: TTTAAAACA -> TGTTTTAAA
-         * 4: AAACCCCGG -> CCGGGGTTT
-         */
+        let records: &[(&str, &[u8])] = &[
+            (
+                "Badabing|Badabum;tax=p:Phylum1,c:Class1,o:Order1,f:Family1,g:Genus1,s:Species1;",
+                b"AAACCCCGT",
+            ),
+            (
+                "Badabing|Badabum;tax=p:Phylum1,c:Class1,o:Order1,f:Family1,g:Genus1,s:Species1;",
+                b"TAACCCCGG",
+            ),
+            (
+                "Badabing|Badabum;tax=p:Phylum1,c:Class1,o:Order1,f:Family1,g:Genus2,s:Species3;",
+                b"TTTAAAACC",
+            ),
+            (
+                "Badabing|Badabum;tax=p:Phylum1,c:Class1,o:Order1,f:Family1,g:Genus2,s:Species3;",
+                b"TTTAAAACA",
+            ),
+            (
+                "Badabing|Badabum;tax=p:Phylum1,c:Class2,o:Order2,f:Family2,g:Genus3,s:Species4;",
+                b"AAACCCCGG",
+            ),
+        ];
 
-        let (_, kmer_map) = tree_and_kmer_map(fasta_str, 8);
-        for k in 0..kmer_map.offsets.len() - 1 {
-            let v = kmer_map.kmer_row(k);
-            if !v.is_empty() {
-                println!("{k:b}:\n {v:?}");
-            }
-        }
+        let path = std::env::temp_dir().join("raxtax_test_cbq_kmers.cbq");
+        let (_, kmer_map) = tree_and_query_kmer_map(records, 8, &path);
+        std::fs::remove_file(&path).unwrap();
 
         assert_eq!(
             // AAACCCCG
             kmer_map
                 .kmer_row(minenc_8mer(0b01_0101_0110))
                 .iter()
-                .sorted()
                 .collect_vec(),
             &[&0, &4]
         );
@@ -717,7 +691,6 @@ AAACCCCGG";
             kmer_map
                 .kmer_row(minenc_8mer(0b0101_0101_1010))
                 .iter()
-                .sorted()
                 .collect_vec(),
             &[&1, &4]
         );
@@ -726,7 +699,6 @@ AAACCCCGG";
             kmer_map
                 .kmer_row(minenc_8mer(0b101_0101_1011))
                 .iter()
-                .sorted()
                 .collect_vec(),
             &[&0]
         );
@@ -735,7 +707,6 @@ AAACCCCGG";
             kmer_map
                 .kmer_row(minenc_8mer(0b0110_1010_1011_1100))
                 .iter()
-                .sorted()
                 .collect_vec(),
             &[&1]
         );
@@ -744,131 +715,375 @@ AAACCCCGG";
             kmer_map
                 .kmer_row(minenc_8mer(0b1010_1111_1111_0000))
                 .iter()
-                .sorted()
                 .collect_vec(),
             &[&2]
         );
-        // GGTTTTAA
         assert_eq!(
-            kmer_map
-                .kmer_row(minenc_8mer(0b1010_1111_1111_0000))
-                .iter()
-                .sorted()
-                .collect_vec(),
-            &[&2]
-        );
-        // GTTTTAAA
-        assert_eq!(
+            // GTTTTAAA
             kmer_map
                 .kmer_row(minenc_8mer(0b1011_1111_1100_0000))
                 .iter()
-                .sorted()
                 .collect_vec(),
             &[&2, &3]
         );
     }
 
     #[test]
-    fn test_batched_sequence_reader_from_file_picks_format_and_decompresses() {
+    fn test_non_cbq_files_rejected_with_bqtools_hint() {
         let dir = std::env::temp_dir();
 
-        let fasta_path = dir.join("raxtax_test_from_file.fasta");
-        std::fs::write(&fasta_path, ">q1\nAAAA\n").unwrap();
-        let skip = HashSet::new();
-        let mut reader = BatchedSequenceReader::from_file(&fasta_path, 10, Some(&skip)).unwrap();
-        let batch = reader.next().unwrap().unwrap();
-        assert_eq!(
-            batch,
-            vec![LabeledSequence {
-                label: "q1".to_string(),
-                sequence: vec![1, 1, 1, 1]
-            }]
-        );
+        // Plain FASTA
+        let fasta_path = dir.join("raxtax_test_reject.fasta");
+        std::fs::write(&fasta_path, ">q1\nACGTACGT\n").unwrap();
+        let err = open_cbq_file(&fasta_path).err().unwrap().to_string();
+        assert!(err.contains("ArcInstitute/bqtools"), "got: {err}");
         std::fs::remove_file(&fasta_path).unwrap();
 
-        let fastq_gz_path = dir.join("raxtax_test_from_file.fastq.gz");
-        let file = std::fs::File::create(&fastq_gz_path).unwrap();
-        let mut encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
-        encoder.write_all(b"@q1\nCCCC\n+\nIIII\n").unwrap();
-        encoder.finish().unwrap();
-        let mut reader = BatchedSequenceReader::from_file(&fastq_gz_path, 10, Some(&skip)).unwrap();
-        let batch = reader.next().unwrap().unwrap();
-        assert_eq!(
-            batch,
-            vec![LabeledSequence {
-                label: "q1".to_string(),
-                sequence: vec![2, 2, 2, 2]
-            }]
-        );
-        std::fs::remove_file(&fastq_gz_path).unwrap();
-    }
+        // Fake .cbq containing FASTQ text
+        let fake_cbq_path = dir.join("raxtax_test_fake.cbq");
+        std::fs::write(&fake_cbq_path, "@q1\nACGTACGT\n+\nIIIIIIII\n").unwrap();
+        let err = open_cbq_file(&fake_cbq_path).err().unwrap().to_string();
+        assert!(err.contains("ArcInstitute/bqtools"), "got: {err}");
+        std::fs::remove_file(&fake_cbq_path).unwrap();
 
-    #[test]
-    fn test_parse_reference_taxonomy_supports_fastq() {
-        let dir = std::env::temp_dir();
-        let fastq_path = dir.join("raxtax_test_reference.fastq");
-        std::fs::write(
-            &fastq_path,
-            "@ref1;tax=p:Phylum1,c:Class1;\nAAACCCTTTGGGA\n+\nIIIIIIIIIIIII\n",
-        )
-        .unwrap();
-        let tree =
-            parse_reference_taxonomy(&fastq_path, KMerEncodingData::new(8).unwrap(), 1).unwrap();
-        assert_eq!(tree.lineages, vec!["p:Phylum1,c:Class1".to_string()]);
-        assert_eq!(tree.num_tips, 1);
-        std::fs::remove_file(&fastq_path).unwrap();
-    }
-
-    #[test]
-    fn test_count_chars_in_file_counts_target_byte() {
-        let data = b"some\ntext\nwith\nfour\nlines\n".to_vec();
-        let count = count_chars_in_file(Cursor::new(data), b'\n').unwrap();
-        assert_eq!(count, 5);
-    }
-
-    #[test]
-    fn test_count_sequences_in_file_plain_fasta() {
-        let dir = std::env::temp_dir();
-        let fasta_path = dir.join("raxtax_test_count_sequences.fasta");
-        std::fs::write(&fasta_path, ">q1\nAAAA\n>q2\nCCCC\n>q3\nGGGG\n>q4\nTTTT\n").unwrap();
-        assert_eq!(count_sequences_in_file(&fasta_path).unwrap(), 4);
-        std::fs::remove_file(&fasta_path).unwrap();
-    }
-
-    #[test]
-    fn test_count_sequences_in_file_plain_fastq() {
-        let dir = std::env::temp_dir();
-        let fastq_path = dir.join("raxtax_test_count_sequences.fastq");
-        std::fs::write(&fastq_path, "@q1\nAAAA\n+\nIIII\n@q2\nCCCC\n+\nIIII\n").unwrap();
-        assert_eq!(count_sequences_in_file(&fastq_path).unwrap(), 2);
-        std::fs::remove_file(&fastq_path).unwrap();
-    }
-
-    #[test]
-    fn test_count_sequences_in_file_gzipped_fastq() {
-        let dir = std::env::temp_dir();
-        let fastq_gz_path = dir.join("raxtax_test_count_sequences.fastq.gz");
-        let file = std::fs::File::create(&fastq_gz_path).unwrap();
-        let mut encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
-        encoder
-            .write_all(b"@q1\nAAAA\n+\nIIII\n@q2\nCCCC\n+\nIIII\n@q3\nGGGG\n+\nIIII\n")
-            .unwrap();
-        encoder.finish().unwrap();
-        assert_eq!(count_sequences_in_file(&fastq_gz_path).unwrap(), 3);
-        std::fs::remove_file(&fastq_gz_path).unwrap();
-    }
-
-    #[test]
-    fn test_count_sequences_in_file_tiny_file() {
-        let dir = std::env::temp_dir();
-        let fasta_path = dir.join("raxtax_test_count_sequences_tiny.fasta");
-        std::fs::write(&fasta_path, ">q\nA\n").unwrap();
-        assert_eq!(count_sequences_in_file(&fasta_path).unwrap(), 1);
-        std::fs::remove_file(&fasta_path).unwrap();
-
-        let empty_path = dir.join("raxtax_test_count_sequences_empty.fasta");
-        std::fs::write(&empty_path, "").unwrap();
-        assert_eq!(count_sequences_in_file(&empty_path).unwrap(), 0);
+        // Empty 0-byte file
+        let empty_path = dir.join("raxtax_test_zero_bytes.cbq");
+        std::fs::write(&empty_path, b"").unwrap();
+        let err = open_cbq_file(&empty_path).err().unwrap().to_string();
+        assert!(err.contains("ArcInstitute/bqtools"), "got: {err}");
         std::fs::remove_file(&empty_path).unwrap();
+
+        // VBQ file (valid BINSEQ, but not CBQ)
+        let vbq_path = dir.join("raxtax_test_reject.vbq");
+        {
+            let file = std::fs::File::create(&vbq_path).unwrap();
+            let mut writer = BinseqWriterBuilder::new(Format::Vbq)
+                .headers(true)
+                .build(file)
+                .unwrap();
+            let rec = SequencingRecordBuilder::default()
+                .s_header(b"q1")
+                .s_seq(b"ACGTACGT")
+                .build()
+                .unwrap();
+            writer.push(rec).unwrap();
+            writer.finish().unwrap();
+        }
+        let err = open_cbq_file(&vbq_path).err().unwrap().to_string();
+        assert!(err.contains("ArcInstitute/bqtools"), "got: {err}");
+        std::fs::remove_file(&vbq_path).unwrap();
+    }
+
+    #[test]
+    fn test_reference_cbq_validation_edge_cases() {
+        let dir = std::env::temp_dir();
+
+        // Headerless CBQ rejected for references
+        let no_hdr_path = dir.join("raxtax_test_ref_no_headers.cbq");
+        write_unpaired_cbq(&no_hdr_path, &[("ignored", b"ACGTACGT")], false, 1 << 16);
+        let err = open_reference_cbq_file(&no_hdr_path)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("without sequence headers"), "got: {err}");
+        std::fs::remove_file(&no_hdr_path).unwrap();
+
+        // Valid 0-record CBQ rejected for references
+        let empty_cbq_path = dir.join("raxtax_test_ref_empty_records.cbq");
+        write_unpaired_cbq(&empty_cbq_path, &[], true, 1 << 16);
+        let err = open_reference_cbq_file(&empty_cbq_path)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("contains no sequences"), "got: {err}");
+        std::fs::remove_file(&empty_cbq_path).unwrap();
+    }
+
+    #[test]
+    fn test_multiblock_reference_taxonomy_with_bins() {
+        let dir = std::env::temp_dir();
+        let path = dir.join("raxtax_test_multiblock_ref.cbq");
+        let records: Vec<(String, Vec<u8>)> = (0..20)
+            .map(|i| {
+                let label = format!("rec{i};tax=p:Phylum{},g:Genus{};BIN{}", i % 3, i % 5, i % 2);
+                let seq = b"ACGTACGTACGTACGTACGTACGTACGTACGT".to_vec();
+                (label, seq)
+            })
+            .collect();
+        let refs: Vec<(&str, &[u8])> = records
+            .iter()
+            .map(|(l, s)| (l.as_str(), s.as_slice()))
+            .collect();
+        // Small block size so records span multiple CBQ blocks across worker threads
+        write_unpaired_cbq(&path, &refs, true, 128);
+
+        let reader = open_reference_cbq_file(&path).unwrap();
+        assert!(reader.num_blocks() > 1);
+        let tree =
+            parse_reference_taxonomy(&reader, &path, KMerEncodingData::new(5).unwrap(), 4).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        assert_eq!(tree.num_tips, 20);
+        assert_eq!(tree.bins, vec!["BIN0".to_string(), "BIN1".to_string()]);
+    }
+
+    #[test]
+    fn test_query_batch_reader_batches_and_skips() {
+        let dir = std::env::temp_dir();
+        let path = dir.join("raxtax_test_query_batches.cbq");
+        let records: &[(&str, &[u8])] = &[
+            ("q1", b"AAAAACGT"),
+            ("q2", b"CCCCACGT"),
+            ("q3", b"GGGGACGT"),
+            ("q4", b"TTTTACGT"),
+            ("q5", b"ACGTACGT"),
+        ];
+        write_unpaired_cbq(&path, records, true, 64);
+
+        let mut skip = HashSet::new();
+        skip.insert("q2".to_string());
+        skip.insert("q4".to_string());
+
+        let encoding_data = KMerEncodingData::new(4).unwrap();
+        let mut reader =
+            QueryBatchReader::from_file(&path, 2, &encoding_data, 2, Some(&skip)).unwrap();
+        let mut batch = QueryBatch::new();
+
+        assert!(reader.next_batch(&mut batch).unwrap());
+        assert_eq!(
+            batch
+                .as_slice()
+                .iter()
+                .map(|r| r.label.as_str())
+                .collect_vec(),
+            vec!["q1", "q3"]
+        );
+
+        assert!(reader.next_batch(&mut batch).unwrap());
+        assert_eq!(
+            batch
+                .as_slice()
+                .iter()
+                .map(|r| r.label.as_str())
+                .collect_vec(),
+            vec!["q5"]
+        );
+
+        assert!(!reader.next_batch(&mut batch).unwrap());
+        assert!(batch.is_empty());
+
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn test_query_batch_reader_paired_end_cbq() {
+        let dir = std::env::temp_dir();
+        let path = dir.join("raxtax_test_paired_queries.cbq");
+        let sseq = b"ACGTACGTAAAA";
+        let xseq = b"CCCCGGTACCAA";
+        write_paired_cbq(&path, &[("pair1", sseq, xseq)], 1 << 16);
+
+        let encoding_data = KMerEncodingData::new(6).unwrap();
+        let mut reader = QueryBatchReader::from_file(&path, 10, &encoding_data, 2, None).unwrap();
+        let mut batch = QueryBatch::new();
+        assert!(reader.next_batch(&mut batch).unwrap());
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch.as_slice()[0].label, "pair1");
+
+        let expected =
+            seq_to_unique_minenc_canon_kmers(b"ACGTACGTAAAANCCCCGGTACCAA", &encoding_data);
+        assert_eq!(batch.as_slice()[0].kmers, expected);
+
+        assert!(!reader.next_batch(&mut batch).unwrap());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn test_query_batch_reader_empty_all_skipped_and_headerless() {
+        let dir = std::env::temp_dir();
+        let encoding_data = KMerEncodingData::new(4).unwrap();
+
+        // 0-record CBQ query file
+        let empty_path = dir.join("raxtax_test_empty_queries.cbq");
+        write_unpaired_cbq(&empty_path, &[], true, 1 << 16);
+        let mut empty_reader =
+            QueryBatchReader::from_file(&empty_path, 16, &encoding_data, 2, None).unwrap();
+        let mut batch = QueryBatch::new();
+        assert!(!empty_reader.next_batch(&mut batch).unwrap());
+        assert!(batch.is_empty());
+        std::fs::remove_file(&empty_path).unwrap();
+
+        // All records skipped via checkpoint set
+        let all_skip_path = dir.join("raxtax_test_all_skipped_queries.cbq");
+        write_unpaired_cbq(
+            &all_skip_path,
+            &[("q1", b"ACGTACGT"), ("q2", b"TTTTAAAA")],
+            true,
+            64,
+        );
+        let mut skip = HashSet::new();
+        skip.insert("q1".to_string());
+        skip.insert("q2".to_string());
+        let mut skip_reader =
+            QueryBatchReader::from_file(&all_skip_path, 16, &encoding_data, 2, Some(&skip))
+                .unwrap();
+        assert!(!skip_reader.next_batch(&mut batch).unwrap());
+        assert!(batch.is_empty());
+        std::fs::remove_file(&all_skip_path).unwrap();
+
+        // Headerless CBQ query file synthesizes numeric record IDs ("0", "1", ...)
+        let no_hdr_path = dir.join("raxtax_test_headerless_queries.cbq");
+        write_unpaired_cbq(
+            &no_hdr_path,
+            &[("ignored0", b"ACGTACGT"), ("ignored1", b"GGGGCCCC")],
+            false,
+            64,
+        );
+        let mut no_hdr_reader =
+            QueryBatchReader::from_file(&no_hdr_path, 16, &encoding_data, 2, None).unwrap();
+        assert!(no_hdr_reader.next_batch(&mut batch).unwrap());
+        assert_eq!(
+            batch
+                .as_slice()
+                .iter()
+                .map(|r| r.label.as_str())
+                .collect_vec(),
+            vec!["0", "1"]
+        );
+        assert_eq!(
+            batch.as_slice()[0].kmers,
+            seq_to_unique_minenc_canon_kmers(b"ACGTACGT", &encoding_data)
+        );
+        std::fs::remove_file(&no_hdr_path).unwrap();
+    }
+
+    #[test]
+    fn test_truncated_and_corrupted_cbq_rejected() {
+        let dir = std::env::temp_dir();
+
+        // Starts with valid CBQ magic bytes, but truncated before minimum header+footer length
+        let trunc_path = dir.join("raxtax_test_truncated_magic.cbq");
+        let mut trunc_bytes = binseq::cbq::FILE_MAGIC.to_vec();
+        trunc_bytes.extend_from_slice(&[0_u8; 8]);
+        std::fs::write(&trunc_path, &trunc_bytes).unwrap();
+        let err = open_cbq_file(&trunc_path).err().unwrap().to_string();
+        assert!(
+            err.contains("Truncated or corrupted CBQ file"),
+            "got: {err}"
+        );
+        std::fs::remove_file(&trunc_path).unwrap();
+
+        // Starts with valid CBQ magic bytes and >= MIN_CBQ_FILE_LEN, but garbage payload
+        let corrupt_path = dir.join("raxtax_test_corrupt_payload.cbq");
+        let mut corrupt_bytes = binseq::cbq::FILE_MAGIC.to_vec();
+        corrupt_bytes.resize(256, 0xFF);
+        std::fs::write(&corrupt_path, &corrupt_bytes).unwrap();
+        assert!(open_cbq_file(&corrupt_path).is_err());
+        std::fs::remove_file(&corrupt_path).unwrap();
+
+        // Valid CBQ header + valid IndexFooter magic, but overflowing IndexFooter.bytes (u64::MAX)
+        // which would otherwise underflow `footer_start - index_footer.bytes as usize` in binseq.
+        let overflow_footer_path = dir.join("raxtax_test_overflow_footer.cbq");
+        write_unpaired_cbq(&overflow_footer_path, &[("q0", b"ACGTACGT")], true, 64);
+        let mut valid_bytes = std::fs::read(&overflow_footer_path).unwrap();
+        let footer_pos = valid_bytes.len() - size_of::<binseq::cbq::IndexFooter>();
+        let bad_footer = binseq::cbq::IndexFooter::new(u64::MAX);
+        valid_bytes[footer_pos..].copy_from_slice(bad_footer.as_bytes());
+        std::fs::write(&overflow_footer_path, &valid_bytes).unwrap();
+        let err = open_cbq_file(&overflow_footer_path)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("invalid index size"), "got: {err}");
+        std::fs::remove_file(&overflow_footer_path).unwrap();
+
+        // Helper to replace the trailing CBQ index of a single-block CBQ file with a custom
+        // single BlockRange(offset, cumulative_records).
+        let write_custom_index_cbq = |dst: &Path, offset: u64, cumulative_records: u64| {
+            write_unpaired_cbq(dst, &[("q0", b"ACGTACGT")], true, 64);
+            let mut bytes = std::fs::read(dst).unwrap();
+            let orig_footer_pos = bytes.len() - size_of::<binseq::cbq::IndexFooter>();
+            let orig_z_len = u64::from_ne_bytes(
+                bytes[orig_footer_pos..orig_footer_pos + 8]
+                    .try_into()
+                    .unwrap(),
+            ) as usize;
+            let orig_iheader_pos =
+                orig_footer_pos - orig_z_len - size_of::<binseq::cbq::IndexHeader>();
+            bytes.truncate(orig_iheader_pos);
+
+            let range_words = [offset, cumulative_records];
+            let range_bytes =
+                unsafe { std::slice::from_raw_parts(range_words.as_ptr().cast::<u8>(), 16) };
+            let idx = binseq::cbq::Index::from_bytes(range_bytes).unwrap();
+            let z_idx = idx.encoded().unwrap();
+            let iheader = binseq::cbq::IndexHeader::new(idx.size(), z_idx.len() as u64);
+            let ifooter = binseq::cbq::IndexFooter::new(z_idx.len() as u64);
+            bytes.extend_from_slice(iheader.as_bytes());
+            bytes.extend_from_slice(&z_idx);
+            bytes.extend_from_slice(ifooter.as_bytes());
+            std::fs::write(dst, &bytes).unwrap();
+        };
+
+        // Corrupted BlockRange offset pointing past the block data area must be rejected cleanly
+        let bad_offset_path = dir.join("raxtax_test_bad_block_offset.cbq");
+        write_custom_index_cbq(&bad_offset_path, 1_000_000, 1);
+        let err = open_cbq_file(&bad_offset_path).err().unwrap().to_string();
+        assert!(err.contains("invalid block index entry"), "got: {err}");
+        std::fs::remove_file(&bad_offset_path).unwrap();
+
+        // Corrupted BlockRange.cumulative_records exceeding actual BlockHeader.num_records must
+        // fail in QueryBatchReader::next_batch instead of emitting unclaimed/stale records.
+        let inflated_count_path = dir.join("raxtax_test_inflated_record_count.cbq");
+        write_custom_index_cbq(
+            &inflated_count_path,
+            size_of::<binseq::cbq::FileHeader>() as u64,
+            3,
+        );
+        let enc = KMerEncodingData::new(4).unwrap();
+        let mut q_reader =
+            QueryBatchReader::from_file(&inflated_count_path, 4, &enc, 2, None).unwrap();
+        let mut batch = QueryBatch::new();
+        let err = q_reader.next_batch(&mut batch).err().unwrap().to_string();
+        assert!(err.contains("missing record"), "got: {err}");
+        std::fs::remove_file(&inflated_count_path).unwrap();
+    }
+
+    #[test]
+    fn test_query_batch_reader_exact_block_boundaries() {
+        let dir = std::env::temp_dir();
+        let path = dir.join("raxtax_test_exact_block_boundaries.cbq");
+        let records_owned: Vec<(String, Vec<u8>)> = (0..24)
+            .map(|i| {
+                (
+                    format!("query_{i:02}"),
+                    b"ACGTACGTACGTACGTACGTACGTACGT".to_vec(),
+                )
+            })
+            .collect();
+        let records: Vec<(&str, &[u8])> = records_owned
+            .iter()
+            .map(|(l, s)| (l.as_str(), s.as_slice()))
+            .collect();
+        // Force multiple small blocks (~2 records per block) and step across exact boundaries
+        write_unpaired_cbq(&path, &records, true, 64);
+        let probe = open_cbq_file(&path).unwrap();
+        assert!(probe.num_blocks() >= 4);
+
+        let enc = KMerEncodingData::new(5).unwrap();
+        for batch_size in [1, 2, 3, 4, 6] {
+            let mut reader = QueryBatchReader::from_file(&path, batch_size, &enc, 3, None).unwrap();
+            let mut batch = QueryBatch::new();
+            let mut seen = Vec::new();
+            while reader.next_batch(&mut batch).unwrap() {
+                assert!(batch.len() <= batch_size);
+                seen.extend(batch.as_slice().iter().map(|r| r.label.clone()));
+            }
+            assert_eq!(
+                seen,
+                records_owned.iter().map(|(l, _)| l.clone()).collect_vec()
+            );
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 }

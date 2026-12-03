@@ -28,9 +28,9 @@ impl EvaluationResult<'_, '_> {
         )
     }
 
-    pub fn get_tsv_string(&self, sequence: &String) -> String {
+    pub fn get_tsv_string(&self) -> String {
         format!(
-            "{}\t{}\t{:.5}\t{:.5}\t{}",
+            "{}\t{}\t{:.5}\t{:.5}",
             self.query_label,
             self.lineage
                 .split(',')
@@ -43,7 +43,6 @@ impl EvaluationResult<'_, '_> {
                 .join("\t"),
             self.local_signal,
             self.global_signal,
-            sequence
         )
     }
 }

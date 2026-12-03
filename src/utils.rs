@@ -1,4 +1,8 @@
-use anyhow::{bail, Result};
+use std::marker::PhantomData;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use anyhow::{bail, ensure, Result};
+use binseq::BinseqRecord;
 use itertools::Itertools;
 use log::{log_enabled, warn};
 use logging_timer::time;
@@ -8,13 +12,26 @@ use crate::lineage;
 
 pub const F64_OUTPUT_ACCURACY: u32 = 2;
 
-pub fn map_four_to_two_bit_repr(c: u8) -> Option<u8> {
-    match c {
-        0b0001 => Some(0b00), // A
-        0b0010 => Some(0b01), // C
-        0b0100 => Some(0b10), // G
-        0b1000 => Some(0b11), // T
-        _ => None,
+const ASCII_TO_TWO_BIT_LUT: [u8; 256] = {
+    let mut lut = [0xFF; 256];
+    lut[b'A' as usize] = 0b00;
+    lut[b'a' as usize] = 0b00;
+    lut[b'C' as usize] = 0b01;
+    lut[b'c' as usize] = 0b01;
+    lut[b'G' as usize] = 0b10;
+    lut[b'g' as usize] = 0b10;
+    lut[b'T' as usize] = 0b11;
+    lut[b't' as usize] = 0b11;
+    lut
+};
+
+#[inline]
+pub fn map_ascii_to_two_bit_repr(c: u8) -> Option<u8> {
+    let v = ASCII_TO_TWO_BIT_LUT[c as usize];
+    if v < 4 {
+        Some(v)
+    } else {
+        None
     }
 }
 
@@ -174,12 +191,12 @@ fn encode_prime(kmer: u32, common_prefix_length: u8, encoding_data: &KMerEncodin
     right | remainder
 }
 
-/// Extracts canonical k-mers from the given sequence.
-/// where k is odd and 1 <= k <= 16.
-/// Invalid characters are ignored, any k-mer containing an invalid character is skipped.
-/// Canonical k-mers are encoded using a minimal encoding scheme and are thus in the range [0, 1/2 * 4^k).
+/// Extracts canonical k-mers from the given ASCII DNA sequence (`A`/`C`/`G`/`T`, case-insensitive),
+/// where `1 <= k <= 16`.
+/// Invalid or ambiguous characters (such as `N`) are ignored; any k-mer window containing one is skipped.
+/// Canonical k-mers are encoded using a minimal encoding scheme.
 /// (see Wittler R. General encoding of canonical k-mers. Peer Community Journal. 2023)
-/// May yield duplicate k-mers, use `seq_to_unique_canon_kmers` to get unique sorted k-mers.
+/// May yield duplicate k-mers; use [`seq_to_unique_minenc_canon_kmers`] to get unique sorted k-mers.
 pub fn seq_to_minenc_canon_kmer_iter<'a, 'b>(
     sequence: &'a [u8],
     encoding_data: &'b KMerEncodingData,
@@ -190,8 +207,8 @@ pub fn seq_to_minenc_canon_kmer_iter<'a, 'b>(
     let mut filled_bases = 0_u8; // Tracks how many consecutive valid bases we have processed
 
     std::iter::from_fn(move || {
-        for char in seq_iter.by_ref() {
-            if let Some(repr) = map_four_to_two_bit_repr(*char) {
+        for &byte in seq_iter.by_ref() {
+            if let Some(repr) = map_ascii_to_two_bit_repr(byte) {
                 // Add repr to the end of kmer
                 kmer = (kmer << 2) | repr as u32;
                 // Clear any bits that exceed our k-mer size
@@ -205,7 +222,6 @@ pub fn seq_to_minenc_canon_kmer_iter<'a, 'b>(
 
                 filled_bases += 1;
                 if filled_bases >= encoding_data.k {
-                    // Only yield a valid k-mer once our sliding window has 8 consecutive valid bases
                     return Some(encode(kmer, rev_compl_kmer, encoding_data));
                 }
             } else {
@@ -221,12 +237,10 @@ pub fn seq_to_minenc_canon_kmer_iter<'a, 'b>(
     })
 }
 
-/// Extracts all canonical k-mers from the given sequence, where k is odd and 1 <= k <= 16.
-/// Invalid characters are ignored, any k-mer containing an invalid character is skipped.
-/// Canonical k-mers are encoded using a minimal encoding scheme and are thus in the range [0, 1/2 * 4^k).
-/// (see Wittler R. General encoding of canonical k-mers. Peer Community Journal. 2023)
+/// Extracts all unique sorted canonical k-mers from the given ASCII DNA sequence (`1 <= k <= 16`).
+/// Invalid or ambiguous characters are ignored; any k-mer containing one is skipped.
+/// Canonical k-mers are encoded using Wittler's minimal encoding scheme.
 #[time("trace")]
-/// The resulting k-mers are sorted and unique.
 pub fn seq_to_unique_minenc_canon_kmers(
     sequence: &[u8],
     encoding_data: &KMerEncodingData,
@@ -247,6 +261,24 @@ pub fn seq_to_unique_minenc_canon_kmers_into(
 ) {
     kmers.clear();
     kmers.extend(seq_to_minenc_canon_kmer_iter(sequence, encoding_data));
+    kmers.sort_unstable();
+    kmers.dedup();
+}
+
+/// Extracts all unique sorted canonical k-mers from a [`BinseqRecord`] into `kmers` (cleared first),
+/// reusing its allocation. For paired-end records, unites the k-mer sets of both mates without
+/// spanning the mate boundary (equivalent to concatenating `sseq`, `N`, and `xseq`).
+#[time("trace")]
+pub fn record_to_unique_minenc_canon_kmers_into<R: BinseqRecord>(
+    record: &R,
+    encoding_data: &KMerEncodingData,
+    kmers: &mut Vec<u32>,
+) {
+    kmers.clear();
+    kmers.extend(seq_to_minenc_canon_kmer_iter(record.sseq(), encoding_data));
+    if record.is_paired() {
+        kmers.extend(seq_to_minenc_canon_kmer_iter(record.xseq(), encoding_data));
+    }
     kmers.sort_unstable();
     kmers.dedup();
 }
@@ -290,25 +322,133 @@ pub fn canonicalize(kmer: u32, k: u8) -> u32 {
     std::cmp::min(kmer, rev_compl)
 }
 
-pub fn decompress_sequence(sequence: &[u8]) -> String {
-    sequence
-        .iter()
-        .map(|c| match c {
-            0b0001 => 'A',
-            0b0010 => 'C',
-            0b0100 => 'G',
-            0b1000 => 'T',
-            _ => '-',
-        })
-        .join("")
-}
-
-pub fn get_results_tsv(results: &[lineage::EvaluationResult<'_, '_>], sequence: String) -> String {
+pub fn get_results_tsv(results: &[lineage::EvaluationResult<'_, '_>]) -> String {
     results
         .iter()
-        .map(|er| er.get_tsv_string(&sequence))
+        .map(lineage::EvaluationResult::get_tsv_string)
         .collect_vec()
         .join("\n")
+}
+
+/// Allows worker threads to claim exclusive `&mut T` access to distinct elements of a slice
+/// without locks, enforcing at runtime via `claimed` that every index is claimed at most once.
+pub(crate) struct DisjointMutSlice<'a, T> {
+    ptr: *mut T,
+    len: usize,
+    claimed: &'a [AtomicBool],
+    _marker: PhantomData<&'a mut [T]>,
+}
+
+impl<T> Clone for DisjointMutSlice<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for DisjointMutSlice<'_, T> {}
+
+// SAFETY: Each index `idx < len` can be claimed at most once (`claimed[idx].swap(true, ...)`),
+// so no two threads can ever obtain mutable references to the same element.
+unsafe impl<T: Send> Send for DisjointMutSlice<'_, T> {}
+unsafe impl<T: Send> Sync for DisjointMutSlice<'_, T> {}
+
+impl<'a, T> DisjointMutSlice<'a, T> {
+    pub(crate) fn new(slice: &'a mut [T], claimed: &'a mut [AtomicBool]) -> Self {
+        let len = slice.len();
+        assert!(claimed.len() >= len);
+        for flag in &mut claimed[..len] {
+            *flag.get_mut() = false;
+        }
+        let ptr = slice.as_mut_ptr();
+        Self {
+            ptr,
+            len,
+            claimed: &claimed[..len],
+            _marker: PhantomData,
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::mut_from_ref)]
+    pub(crate) fn claim_mut(&self, idx: usize) -> Result<&'a mut T> {
+        ensure!(
+            idx < self.len,
+            "CBQ record index {idx} out of bounds (expected < {})",
+            self.len
+        );
+        ensure!(
+            !self.claimed[idx].swap(true, Ordering::Relaxed),
+            "Corrupted CBQ file: duplicate record index {idx}"
+        );
+        // SAFETY: `idx < self.len`, `self.ptr` is valid for `self.len` initialized `T` values
+        // for `'a`, and the atomic swap guarantees `idx` is claimed at most once across all threads.
+        Ok(unsafe { &mut *self.ptr.add(idx) })
+    }
+}
+
+/// Allows worker threads to claim exclusive `&mut [T]` access to distinct fixed-length rows of a
+/// flat `n_rows * row_len` buffer without locks, enforcing row uniqueness at runtime via `claimed`.
+pub(crate) struct DisjointMutRows<'a, T> {
+    ptr: *mut T,
+    n_rows: usize,
+    row_len: usize,
+    claimed: &'a [AtomicBool],
+    _marker: PhantomData<&'a mut [T]>,
+}
+
+impl<T> Clone for DisjointMutRows<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for DisjointMutRows<'_, T> {}
+
+// SAFETY: Each `row < n_rows` can be claimed at most once (`claimed[row].swap(true, ...)`),
+// so returned row slices `[row * row_len .. (row + 1) * row_len]` are disjoint across threads.
+unsafe impl<T: Send> Send for DisjointMutRows<'_, T> {}
+unsafe impl<T: Send> Sync for DisjointMutRows<'_, T> {}
+
+impl<'a, T> DisjointMutRows<'a, T> {
+    pub(crate) fn new(
+        slice: &'a mut [T],
+        n_rows: usize,
+        row_len: usize,
+        claimed: &'a mut [AtomicBool],
+    ) -> Self {
+        assert_eq!(slice.len(), n_rows * row_len);
+        assert!(claimed.len() >= n_rows);
+        for flag in &mut claimed[..n_rows] {
+            *flag.get_mut() = false;
+        }
+        let ptr = slice.as_mut_ptr();
+        Self {
+            ptr,
+            n_rows,
+            row_len,
+            claimed: &claimed[..n_rows],
+            _marker: PhantomData,
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::mut_from_ref)]
+    pub(crate) fn claim_row_mut(&self, row: usize) -> Result<&'a mut [T]> {
+        ensure!(
+            row < self.n_rows,
+            "Reference index {row} out of bounds (expected < {})",
+            self.n_rows
+        );
+        ensure!(
+            !self.claimed[row].swap(true, Ordering::Relaxed),
+            "Corrupted CBQ file: duplicate reference index {row}"
+        );
+        // SAFETY: `row < self.n_rows`, `self.ptr` is valid for `self.n_rows * self.row_len`
+        // initialized `T` elements for `'a`, and `row` is claimed at most once across all threads.
+        Ok(unsafe {
+            std::slice::from_raw_parts_mut(self.ptr.add(row * self.row_len), self.row_len)
+        })
+    }
 }
 
 pub fn get_results_binning(result: Option<(String, f64)>) -> String {
@@ -428,14 +568,60 @@ pub fn get_thread_ids() -> Result<Vec<usize>> {
 
 #[cfg(test)]
 mod tests {
+    use binseq::{BinseqRecord, BitSize};
     use itertools::assert_equal;
     use statrs::assert_almost_eq;
 
+    use crate::lineage::EvaluationResult;
     use crate::utils::{
-        cosine_similarity, decompress_sequence, encode, euclidean_distance_l1, euclidean_norm,
-        map_four_to_two_bit_repr, reverse_complement, seq_to_minenc_canon_kmer_iter,
-        seq_to_unique_minenc_canon_kmers, KMerEncodingData,
+        cosine_similarity, encode, euclidean_distance_l1, euclidean_norm, get_results_tsv,
+        map_ascii_to_two_bit_repr, record_to_unique_minenc_canon_kmers_into, reverse_complement,
+        seq_to_minenc_canon_kmer_iter, seq_to_unique_minenc_canon_kmers, KMerEncodingData,
     };
+
+    struct MockPairedRecord<'a> {
+        sseq: &'a [u8],
+        xseq: Option<&'a [u8]>,
+    }
+
+    impl BinseqRecord for MockPairedRecord<'_> {
+        fn bitsize(&self) -> BitSize {
+            BitSize::Two
+        }
+        fn index(&self) -> u64 {
+            0
+        }
+        fn flag(&self) -> Option<u64> {
+            None
+        }
+        fn sheader(&self) -> &[u8] {
+            b"q"
+        }
+        fn xheader(&self) -> &[u8] {
+            b""
+        }
+        fn slen(&self) -> u64 {
+            self.sseq.len() as u64
+        }
+        fn xlen(&self) -> u64 {
+            self.xseq.map_or(0, <[u8]>::len) as u64
+        }
+        fn sbuf(&self) -> &[u64] {
+            &[]
+        }
+        fn xbuf(&self) -> &[u64] {
+            &[]
+        }
+        fn sseq(&self) -> &[u8] {
+            self.sseq
+        }
+        fn xseq(&self) -> &[u8] {
+            self.xseq.unwrap_or(&[])
+        }
+        fn is_paired(&self) -> bool {
+            self.xseq.is_some()
+        }
+    }
 
     #[test]
     fn test_euclidean_norm() {
@@ -467,18 +653,21 @@ mod tests {
 
     #[test]
     fn test_map() {
-        assert_equal(map_four_to_two_bit_repr(1), Some(0));
-        assert_equal(map_four_to_two_bit_repr(2), Some(1));
-        assert_equal(map_four_to_two_bit_repr(4), Some(2));
-        assert_equal(map_four_to_two_bit_repr(8), Some(3));
-        assert!(map_four_to_two_bit_repr(10).is_none());
+        assert_equal(map_ascii_to_two_bit_repr(b'A'), Some(0));
+        assert_equal(map_ascii_to_two_bit_repr(b'a'), Some(0));
+        assert_equal(map_ascii_to_two_bit_repr(b'C'), Some(1));
+        assert_equal(map_ascii_to_two_bit_repr(b'c'), Some(1));
+        assert_equal(map_ascii_to_two_bit_repr(b'G'), Some(2));
+        assert_equal(map_ascii_to_two_bit_repr(b'g'), Some(2));
+        assert_equal(map_ascii_to_two_bit_repr(b'T'), Some(3));
+        assert_equal(map_ascii_to_two_bit_repr(b't'), Some(3));
+        assert!(map_ascii_to_two_bit_repr(b'N').is_none());
+        assert!(map_ascii_to_two_bit_repr(b'Y').is_none());
     }
 
     #[test]
     fn test_seq_to_unique_canon_kmers() {
         let encoding_data = KMerEncodingData::new(8).unwrap();
-        // mirrors the `minenc_8mer` pattern used in parser.rs's tests: turns a raw,
-        // literal 2-bit-packed 8-mer into its minimal-encoded canonical code.
         let minenc = |kmer: u32| encode(kmer, reverse_complement(kmer, 8), &encoding_data);
 
         let check_output = |input_seq: &[u8], mut kmers_expected: Vec<u32>| {
@@ -489,7 +678,7 @@ mod tests {
         };
 
         // no invalid chars
-        let seq1 = vec![1, 2, 1, 4, 8, 2, 8, 4, 1, 4, 8, 2, 8, 4, 1, 4];
+        let seq1 = b"ACAGTCTGAGTCTGAG";
         let expected1 = vec![
             minenc(0b0001_0010_1101_1110),
             minenc(0b0001_1101_0010_0001),
@@ -501,18 +690,15 @@ mod tests {
             minenc(0b1000_1011_0111_1000),
         ];
         let expected2 = expected1.clone();
-        check_output(&seq1, expected1);
+        check_output(seq1, expected1);
 
         // seq2 has invalid chars at front and end
-        let seq2 = vec![
-            12, 13, 1, 2, 1, 4, 8, 2, 8, 4, 1, 4, 8, 2, 8, 4, 1, 4, 17, 3,
-        ];
-        // expected2 is same as expected1
-        check_output(&seq2, expected2);
+        let seq2 = b"NNACAGTCTGAGTCTGAGNM";
+        check_output(seq2, expected2);
 
-        let seq3 = vec![1, 1, 2, 2, 4, 4, 8, 8, 11, 17, 1, 1, 2, 2, 4, 4, 8, 8];
+        let seq3 = b"AACCGGTTNNAACCGGTT";
         let expected3 = vec![minenc(0b0000_0101_1010_1111)];
-        check_output(&seq3, expected3);
+        check_output(seq3, expected3);
     }
 
     #[test]
@@ -523,32 +709,69 @@ mod tests {
         // Two consecutive, distinct 8-mer windows must be yielded in encounter order,
         // with duplicates preserved (unlike `seq_to_unique_minenc_canon_kmers`, which
         // deduplicates and sorts).
-        let seq = vec![1, 1, 1, 1, 1, 1, 1, 1, 2]; // AAAAAAAA, then AAAAAAAC
-        let output: Vec<u32> = seq_to_minenc_canon_kmer_iter(&seq, &encoding_data).collect();
+        let seq = b"AAAAAAAAC"; // AAAAAAAA, then AAAAAAAC
+        let output: Vec<u32> = seq_to_minenc_canon_kmer_iter(seq, &encoding_data).collect();
         assert_eq!(output, vec![minenc(0), minenc(1)]);
 
         // An invalid/ambiguous character resets the sliding window: no k-mer is
         // yielded until 8 consecutive valid bases have accumulated again.
-        let seq_with_gap = vec![1, 1, 1, 1, 1, 1, 1, 17, 1, 1, 1, 1, 1, 1, 1];
+        let seq_with_gap = b"AAAAAAANAAAAAAA";
         assert!(
-            seq_to_minenc_canon_kmer_iter(&seq_with_gap, &encoding_data)
+            seq_to_minenc_canon_kmer_iter(seq_with_gap, &encoding_data)
                 .next()
                 .is_none(),
             "only 7 consecutive valid bases follow the reset; no 8-mer should be produced"
         );
 
-        let mut seq_after_gap = seq_with_gap;
-        seq_after_gap.push(1); // 8 consecutive valid bases after the gap
+        let seq_after_gap = b"AAAAAAANAAAAAAAA"; // 8 consecutive valid bases after the gap
         let output_after_gap: Vec<u32> =
-            seq_to_minenc_canon_kmer_iter(&seq_after_gap, &encoding_data).collect();
+            seq_to_minenc_canon_kmer_iter(seq_after_gap, &encoding_data).collect();
         assert_eq!(output_after_gap, vec![minenc(0)]);
     }
 
     #[test]
-    fn test_decompress_sequence() {
-        let sequence = vec![1_u8, 2, 1, 4, 8, 2, 8, 4, 1, 4, 8, 2, 8, 4, 1, 4];
-        let decompressed = decompress_sequence(&sequence);
-        assert_eq!(decompressed, String::from("ACAGTCTGAGTCTGAG"));
+    fn test_paired_record_kmers_match_n_concatenation() {
+        let encoding_data = KMerEncodingData::new(8).unwrap();
+        let sseq = b"ACAGTCTGAAAA";
+        let xseq = b"CCCCAGTCTGAG";
+        let rec = MockPairedRecord {
+            sseq,
+            xseq: Some(xseq),
+        };
+        let mut paired_kmers = Vec::new();
+        record_to_unique_minenc_canon_kmers_into(&rec, &encoding_data, &mut paired_kmers);
+
+        let mut concat_with_n = Vec::new();
+        concat_with_n.extend_from_slice(sseq);
+        concat_with_n.push(b'N');
+        concat_with_n.extend_from_slice(xseq);
+        let expected = seq_to_unique_minenc_canon_kmers(&concat_with_n, &encoding_data);
+        assert_eq!(paired_kmers, expected);
+
+        // Ensure junction k-mer AAAACCCC was NOT falsely created across mate boundary
+        let junction_kmer = encode(
+            0b0000_0000_0101_0101,
+            reverse_complement(0b0000_0000_0101_0101, 8),
+            &encoding_data,
+        );
+        assert!(!paired_kmers.contains(&junction_kmer));
+    }
+
+    #[test]
+    fn test_get_results_tsv_omits_sequence() {
+        let query = String::from("q1");
+        let lineage = String::from("Arthropoda,Insecta,Diptera");
+        let res = vec![EvaluationResult {
+            query_label: &query,
+            lineage: &lineage,
+            confidence_values: vec![1.0, 0.85, 0.5],
+            local_signal: 0.67456,
+            global_signal: 0.71234,
+        }];
+        assert_eq!(
+            get_results_tsv(&res),
+            "q1\tArthropoda\t1.00\tInsecta\t0.85\tDiptera\t0.50\t0.67456\t0.71234"
+        );
     }
 
     #[test]

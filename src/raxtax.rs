@@ -1,6 +1,8 @@
-use anyhow::{ensure, Result};
-use std::{path::Path, time::Duration};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
+use anyhow::{ensure, Context, Result};
+use binseq::{cbq, BinseqRecord, ParallelProcessor, ParallelReader};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use log::{debug, Level};
 use logging_timer::{time, timer};
@@ -8,9 +10,14 @@ use rayon::prelude::*;
 
 use crate::io::{Args, ResultsToPrint};
 use crate::lineage;
-use crate::parser::{BatchedSequenceReader, LabeledSequence};
-use crate::tree::{IndexType, KMerMap, Tree};
+use crate::parser::{QueryBatch, QueryBatchReader, QueryRecord};
+use crate::tree::{KMerMap, Tree};
+use crate::utils::DisjointMutRows;
 use crate::{prob, utils};
+
+const MAX_QUERY_TILE: usize = 16;
+const MAX_TILE_BYTES: usize = 16 * 1024 * 1024;
+const REF_TRANSPOSE_BLOCK: usize = 64;
 
 #[derive(Debug, Clone, Copy)]
 pub struct RaxtaxSettings {
@@ -30,48 +37,115 @@ impl RaxtaxSettings {
     }
 }
 
-/// Classifies the queries batch by batch. For every query batch the reference is streamed
-/// in batches of `reference_batch_size` sequences (0 = all at once); for each reference batch
-/// a k-mer map is built and the query batch, split into `10 * n_threads` chunks, is
-/// intersected against it in parallel. After the full pass over the reference, the results of
-/// the query batch are final and are sent to the IO-thread.
-/// If the whole reference fits into a single batch, its k-mer map is only built once.
+#[derive(Clone)]
+struct RefIntersectProcessor<'a> {
+    tree: &'a Tree,
+    kmer_map: &'a KMerMap,
+    rows: DisjointMutRows<'a, u32>,
+    needs_zero: bool,
+    processed_count: &'a AtomicUsize,
+    ref_pb: &'a ProgressBar,
+    ref_kmers: Vec<u32>,
+    batch_count: usize,
+}
+
+impl ParallelProcessor for RefIntersectProcessor<'_> {
+    fn process_record<R: BinseqRecord>(&mut self, record: R) -> binseq::Result<()> {
+        let file_idx = record.index() as usize;
+        let &sorted_ref_idx = self.tree.sorted_idx.get(file_idx).with_context(|| {
+            format!(
+                "Reference record index {file_idx} exceeds taxonomy size {}",
+                self.tree.num_tips
+            )
+        })?;
+        #[allow(clippy::unnecessary_cast)]
+        let row = self.rows.claim_row_mut(sorted_ref_idx as usize)?;
+        if self.needs_zero {
+            row.fill(0);
+        }
+
+        utils::record_to_unique_minenc_canon_kmers_into(
+            &record,
+            &self.tree.encoding_data,
+            &mut self.ref_kmers,
+        );
+        for &kmer in &self.ref_kmers {
+            for &query_idx in self.kmer_map.kmer_row(kmer as usize) {
+                // SAFETY: `query_idx` was inserted by `KMerMap::rebuild(queries)`, so
+                // `query_idx < batch_len == row.len()`.
+                #[allow(clippy::unnecessary_cast)]
+                unsafe {
+                    *row.get_unchecked_mut(query_idx as usize) += 1;
+                }
+            }
+        }
+
+        self.batch_count += 1;
+        Ok(())
+    }
+
+    fn on_batch_complete(&mut self) -> binseq::Result<()> {
+        if self.batch_count > 0 {
+            self.processed_count
+                .fetch_add(self.batch_count, Ordering::Relaxed);
+            self.ref_pb.inc(self.batch_count as u64);
+            self.batch_count = 0;
+        }
+        Ok(())
+    }
+
+    fn on_thread_complete(&mut self) -> binseq::Result<()> {
+        if self.batch_count > 0 {
+            self.processed_count
+                .fetch_add(self.batch_count, Ordering::Relaxed);
+            self.ref_pb.inc(self.batch_count as u64);
+            self.batch_count = 0;
+        }
+        Ok(())
+    }
+}
+
+/// Classifies queries batch by batch. For each query batch a CSR [`KMerMap`] is built over the
+/// batch's queries and the memory-mapped reference `.cbq` file is streamed in parallel, writing
+/// per-reference intersection counts into a reused reference-major `intersections` buffer. Hit
+/// probabilities and lineages for the batch are then evaluated in parallel and sent to the writer
+/// thread.
 #[time("info")]
-pub fn raxtax<I>(
-    query_batches: I,
+pub fn raxtax(
+    query_reader: &mut QueryBatchReader<'_>,
     tree: &Tree,
-    reference_path: &Path,
-    reference_batch_size: usize,
+    ref_reader: &cbq::MmapReader,
+    threads: usize,
     sender: &crossbeam::channel::Sender<ResultsToPrint>,
     settings: RaxtaxSettings,
     n_queries: usize,
-) -> Result<()>
-where
-    I: Iterator<Item = Result<Vec<LabeledSequence>>>,
-{
+) -> Result<()> {
     let n_references = tree.num_tips;
+    ensure!(
+        n_references > 0,
+        "Reference taxonomy contains no reference sequences"
+    );
+    ensure!(
+        ref_reader.num_records() == n_references,
+        "Reference CBQ record count ({}) does not match taxonomy tip count ({n_references}). \
+         Was the reference file modified during the run?",
+        ref_reader.num_records()
+    );
+
     let mut kmer_map = KMerMap::new(&tree.encoding_data);
-    let is_single_ref_batch = reference_batch_size == 0 || reference_batch_size >= n_references;
+    let mut query_batch = QueryBatch::with_capacity(query_reader.batch_size());
 
-    if is_single_ref_batch {
-        // compute the one and only k-mer map
-        let _tmr = timer!(Level::Info; "Creating k-mer map");
-        let mut reader = BatchedSequenceReader::from_file(reference_path, n_references, None)?;
-        let ref_batch = reader.next().transpose()?.unwrap_or_default();
-        ensure!(
-            ref_batch.len() == n_references,
-            "{} contains fewer sequences than when it was first parsed. Was it modified during the run?",
-            reference_path.display()
-        );
-        kmer_map.rebuild(&ref_batch, 0, tree);
-        ensure!(
-            reader.next().is_none(),
-            "{} contains more sequences than when it was first parsed. Was it modified during the run?",
-            reference_path.display()
-        );
-    }
+    // Reference-major intersection matrix (n_references * batch_len):
+    // lineage-sorted reference `r` owns `intersections[r * batch_len..(r + 1) * batch_len]`.
+    let mut intersections: Vec<u32> = Vec::new();
+    let mut ref_claimed: Vec<AtomicBool> =
+        (0..n_references).map(|_| AtomicBool::new(false)).collect();
 
-    let multi_pb = MultiProgress::new();
+    let multi_pb = if cfg!(test) {
+        MultiProgress::with_draw_target(indicatif::ProgressDrawTarget::hidden())
+    } else {
+        MultiProgress::new()
+    };
     let pb = if cfg!(test) {
         ProgressBar::hidden()
     } else {
@@ -88,86 +162,163 @@ where
     let pb = multi_pb.add(pb);
     pb.enable_steady_tick(Duration::from_millis(100));
 
-    // intersection sizes of every query in the batch with every reference sequence,
-    // query i owns intersections[i * num_tips..(i + 1) * num_tips]
-    let mut intersections: Vec<u32> = Vec::new();
+    let mut batch_idx = 0_usize;
+    while query_reader.next_batch(&mut query_batch)? {
+        let queries = query_batch.as_slice();
+        let batch_len = queries.len();
 
-    // unique k-mers of every query in the batch, the inner buffers are reused across batches
-    let mut query_kmers: Vec<Vec<u32>> = Vec::new();
-    for (batch_idx, query_batch) in query_batches.enumerate() {
-        let query_batch = query_batch?;
+        kmer_map.rebuild(queries);
 
-        // process query batch into kmers (in parallel)
-        query_kmers.resize_with(query_batch.len(), Vec::new);
-        query_kmers
-            .par_iter_mut()
-            .zip(query_batch.par_iter())
-            .for_each(|(kmers, query)| {
-                utils::seq_to_unique_minenc_canon_kmers_into(
-                    &query.sequence,
-                    &tree.encoding_data,
-                    kmers,
-                )
-            });
-
-        // zero the intersection buffer in parallel
-        // only for the first and the last (smaller batch) is zeroed lazily by the OS
-        if intersections.len() == query_batch.len() * n_references {
-            intersections.par_iter_mut().for_each(|v| *v = 0);
+        let needed_len = n_references
+            .checked_mul(batch_len)
+            .context("Intersection buffer size overflow")?;
+        let needs_zero = if intersections.capacity() < needed_len {
+            // Drop any smaller previous buffer before allocating so peak memory never doubles.
+            drop(std::mem::take(&mut intersections));
+            intersections = vec![0_u32; needed_len];
+            false
         } else {
-            intersections = vec![0; query_batch.len() * n_references];
-        }
+            if intersections.len() < needed_len {
+                intersections.resize(needed_len, 0);
+            }
+            true
+        };
 
-        // compute k-mer intersections of the queries in current query batch
-        // with all references
-        // requires a pass over the whole reference database
         let tmr = timer!(Level::Debug; "K-mer Intersections");
-        if is_single_ref_batch {
-            // use single precomputed k-mer map to compute intersection of queries in query_batch with all references
-            accumulate_intersections(&kmer_map, &query_kmers, &mut intersections, n_references);
+        let ref_pb = if cfg!(test) {
+            ProgressBar::hidden()
         } else {
-            // do batched pass over reverence database and compute intersections of queries in query_batch
-            // with all references
-            let ref_pb = if cfg!(test) {
-                ProgressBar::hidden()
-            } else {
-                ProgressBar::new(n_references as u64)
-                    .with_style(
-                        ProgressStyle::with_template(
-                            "[{elapsed_precise}] {bar:80.cyan/blue} {pos:>7}/{len:7}[ETA:{eta}] {msg}",
-                        )
-                        .unwrap()
-                        .progress_chars("##-"),
+            ProgressBar::new(n_references as u64)
+                .with_style(
+                    ProgressStyle::with_template(
+                        "[{elapsed_precise}] {bar:80.cyan/blue} {pos:>7}/{len:7}[ETA:{eta}] {msg}",
                     )
-                    .with_message("Intersecting with references...")
-            };
-            let ref_pb = multi_pb.add(ref_pb);
-            ref_pb.enable_steady_tick(Duration::from_millis(100));
-            for_each_reference_batch(
-                reference_path,
-                reference_batch_size,
-                tree,
-                &mut kmer_map,
-                &query_kmers,
-                &mut intersections,
-                &ref_pb,
-            )?;
-            ref_pb.finish_and_clear();
-            debug!("Finished intersecting query batch {batch_idx} with all references");
-        }
+                    .unwrap()
+                    .progress_chars("##-"),
+                )
+                .with_message("Intersecting with references...")
+        };
+        let ref_pb = multi_pb.add(ref_pb);
+        ref_pb.enable_steady_tick(Duration::from_millis(100));
+
+        intersect_references(
+            ref_reader,
+            tree,
+            &kmer_map,
+            &mut intersections[..needed_len],
+            batch_len,
+            needs_zero,
+            &mut ref_claimed,
+            threads,
+            &ref_pb,
+        )?;
+        ref_pb.finish_and_clear();
+        debug!("Finished intersecting query batch {batch_idx} with all references");
         drop(tmr);
 
-        // turn intersection sizes for current query batch into confidence and signal values
-        // send to output writer thread to write to result file
         let tmr = timer!(Level::Debug; "Hit-prob and result computation");
-        query_batch
-            .par_iter()
-            .zip(query_kmers.par_iter())
-            .zip(intersections.par_chunks(n_references))
-            .try_for_each(|((query, k_mers), intersect_buffer)| -> Result<()> {
+        evaluate_query_batch(
+            queries,
+            &intersections[..needed_len],
+            n_references,
+            tree,
+            settings,
+            sender,
+            &pb,
+        )?;
+        drop(tmr);
+
+        batch_idx += 1;
+    }
+
+    pb.finish();
+    Ok(())
+}
+
+/// Streams all reference records in parallel from `ref_reader` and writes their k-mer
+/// intersection counts with the current query batch (`kmer_map`) into `intersections`
+/// (`n_references` rows of length `batch_len`).
+#[allow(clippy::too_many_arguments)]
+fn intersect_references(
+    ref_reader: &cbq::MmapReader,
+    tree: &Tree,
+    kmer_map: &KMerMap,
+    intersections: &mut [u32],
+    batch_len: usize,
+    needs_zero: bool,
+    ref_claimed: &mut [AtomicBool],
+    threads: usize,
+    ref_pb: &ProgressBar,
+) -> Result<()> {
+    let n_references = tree.num_tips;
+    let processed_count = AtomicUsize::new(0);
+    {
+        let rows = DisjointMutRows::new(intersections, n_references, batch_len, ref_claimed);
+        let processor = RefIntersectProcessor {
+            tree,
+            kmer_map,
+            rows,
+            needs_zero,
+            processed_count: &processed_count,
+            ref_pb,
+            ref_kmers: Vec::new(),
+            batch_count: 0,
+        };
+        ref_reader.clone().process_parallel(processor, threads)?;
+    }
+    let total_processed = processed_count.into_inner();
+    ensure!(
+        total_processed == n_references,
+        "Processed {total_processed} reference records, expected {n_references}. \
+         Was the reference file modified during the run?"
+    );
+    Ok(())
+}
+
+/// Evaluates hit probabilities and taxonomic lineages for `queries` in parallel from the
+/// reference-major `intersections` buffer (`n_references * queries.len()`), sending formatted
+/// results to `sender`.
+fn evaluate_query_batch(
+    queries: &[QueryRecord],
+    intersections: &[u32],
+    n_references: usize,
+    tree: &Tree,
+    settings: RaxtaxSettings,
+    sender: &crossbeam::channel::Sender<ResultsToPrint>,
+    pb: &ProgressBar,
+) -> Result<()> {
+    let batch_len = queries.len();
+    if batch_len == 0 {
+        return Ok(());
+    }
+
+    let num_threads = rayon::current_num_threads().max(1);
+    let max_by_parallelism = batch_len.div_ceil(num_threads * 4);
+    let max_by_mem = MAX_TILE_BYTES / (n_references * size_of::<u32>()).max(1);
+    let tile = max_by_parallelism
+        .min(max_by_mem.max(1))
+        .clamp(1, MAX_QUERY_TILE);
+
+    queries.par_chunks(tile).enumerate().try_for_each_init(
+        || vec![0_u32; tile * n_references],
+        |tile_buf, (chunk_idx, query_chunk)| -> Result<()> {
+            let q_start = chunk_idx * tile;
+            let w = query_chunk.len();
+            transpose_query_slab(
+                intersections,
+                n_references,
+                batch_len,
+                q_start,
+                w,
+                &mut tile_buf[..w * n_references],
+            );
+
+            for (q_local, query) in query_chunk.iter().enumerate() {
+                let intersect_buffer =
+                    &tile_buf[q_local * n_references..(q_local + 1) * n_references];
                 let highest_hit_probs = prob::highest_hit_prob_per_reference(
-                    k_mers.len() as u32,
-                    k_mers.len() / 2,
+                    query.kmers.len() as u32,
+                    query.kmers.len() / 2,
                     intersect_buffer,
                 );
                 let (eval_res, bin_res) =
@@ -176,10 +327,7 @@ where
                 assert!(!eval_res.is_empty());
                 let primary_results = utils::get_results(&eval_res);
                 let tsv_results = if settings.tsv {
-                    Some(utils::get_results_tsv(
-                        &eval_res,
-                        utils::decompress_sequence(&query.sequence),
-                    ))
+                    Some(utils::get_results_tsv(&eval_res))
                 } else {
                     None
                 };
@@ -195,142 +343,420 @@ where
                     binning_result,
                 ))?;
                 pb.inc(1);
-                Ok(())
-            })?;
-        drop(tmr)
-    }
-
-    pb.finish();
-    Ok(())
-}
-
-/// Streams the reference file in batches of `ref_batch_size` sequences, rebuilds `kmer_map`
-/// for each batch and accumulates the resulting k-mer intersections with `query_kmers`
-/// into `intersections`. `ref_pb` is advanced by each batch's sequence count, tracking
-/// progress through the reference database for the current query batch.
-fn for_each_reference_batch(
-    reference_path: &Path,
-    ref_batch_size: usize,
-    tree: &Tree,
-    kmer_map: &mut KMerMap,
-    query_kmers: &[Vec<u32>],
-    intersections: &mut [u32],
-    ref_pb: &ProgressBar,
-) -> Result<()> {
-    let mut n_references = 0;
-    for ref_batch in BatchedSequenceReader::from_file(reference_path, ref_batch_size, None)? {
-        let ref_batch = ref_batch?;
-        ensure!(
-            n_references + ref_batch.len() <= tree.num_tips,
-            "{} contains more sequences than when it was first parsed. Was it modified during the run?",
-            reference_path.display()
-        );
-        kmer_map.rebuild(&ref_batch, n_references, tree);
-        n_references += ref_batch.len();
-
-        accumulate_intersections(kmer_map, query_kmers, intersections, tree.num_tips);
-
-        ref_pb.inc(ref_batch.len() as u64);
-    }
-    ensure!(
-        n_references == tree.num_tips,
-        "{} contains fewer sequences than when it was first parsed. Was it modified during the run?",
-        reference_path.display()
-    );
-    Ok(())
-}
-
-/// Adds the intersection sizes of every query with the reference sequences of `kmer_map` to
-/// `intersections` (query i owns `intersections[i *  n_references..(i + 1) * n_references]`).
-fn accumulate_intersections(
-    kmer_map: &KMerMap,
-    query_kmers: &[Vec<u32>],
-    intersections: &mut [u32],
-    n_references: usize,
-) {
-    query_kmers
-        .par_iter()
-        .zip(intersections.par_chunks_mut(n_references))
-        .for_each(|(k_mers, intersect_buffer)| {
-            for query_kmer in k_mers {
-                kmer_map.kmer_row(*query_kmer as usize).iter().for_each(
-                    |sequence_id: &IndexType| {
-                        // cast is necessary, because sequence_id is u32 if not cfg(huge_db)
-                        // SAFETY: sequence ids are sorted indices into the tree, so < num_tips
-                        #[allow(clippy::unnecessary_cast)]
-                        unsafe {
-                            *intersect_buffer.get_unchecked_mut(*sequence_id as usize) += 1
-                        };
-                    },
-                );
             }
-        });
+            Ok(())
+        },
+    )
+}
+
+/// Cache-blocked transpose of columns `q_start..q_start + w` of the `n_references x batch_len`
+/// matrix `intersections` into the `w x n_references` buffer `dst`.
+fn transpose_query_slab(
+    intersections: &[u32],
+    n_references: usize,
+    batch_len: usize,
+    q_start: usize,
+    w: usize,
+    dst: &mut [u32],
+) {
+    debug_assert_eq!(intersections.len(), n_references * batch_len);
+    debug_assert_eq!(dst.len(), w * n_references);
+    debug_assert!(q_start + w <= batch_len);
+
+    for r_start in (0..n_references).step_by(REF_TRANSPOSE_BLOCK) {
+        let r_end = (r_start + REF_TRANSPOSE_BLOCK).min(n_references);
+        for r in r_start..r_end {
+            let src_row = &intersections[r * batch_len + q_start..r * batch_len + q_start + w];
+            for (q_local, &val) in src_row.iter().enumerate() {
+                dst[q_local * n_references + r] = val;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use ahash::HashSet;
+    use std::sync::atomic::AtomicBool;
+
+    use ahash::{HashSet, HashSetExt};
     use indicatif::ProgressBar;
     use itertools::Itertools;
-    use std::io::Cursor;
 
-    use super::for_each_reference_batch;
-    use crate::parser::{parse_reference_taxonomy, FastaSequenceReader, LabeledSequence};
+    use super::{intersect_references, raxtax, transpose_query_slab, RaxtaxSettings};
+    use crate::io::ResultsToPrint;
+    use crate::parser::tests::{write_paired_cbq, write_unpaired_cbq};
+    use crate::parser::{
+        open_reference_cbq_file, parse_reference_taxonomy, QueryBatch, QueryBatchReader,
+    };
     use crate::tree::KMerMap;
     use crate::utils::{seq_to_unique_minenc_canon_kmers, KMerEncodingData};
 
     #[test]
-    fn test_batched_reference_intersections_match_single_batch() {
-        // lineages deliberately not in sorted order, so file order != sorted order
-        let reference_str = ">r0;tax=p:B,c:B2;\nACGTTGCAAGCTTAGC\n\
-                             >r1;tax=p:A,c:A1;\nACGTTGCAAGGTTAGA\n\
-                             >r2;tax=p:C,c:C1;\nTTTTGGGGCCCCAAAA\n\
-                             >r3;tax=p:A,c:A1;\nACGTACGTACGTACGT\n\
-                             >r4;tax=p:B,c:B1;\nGCTAAGCTTGCAACGT\n";
-        let query_str = ">q0\nACGTTGCAAGCTTAGC\n>q1\nTTTTGGGGCCCCAAAT\n>q2\nACGTACGTACGAACGT\n";
-        let path = std::env::temp_dir().join("raxtax_test_batched_reference.fasta");
-        std::fs::write(&path, reference_str).unwrap();
+    fn test_batched_query_intersections_and_end_to_end_match_single_batch() {
+        let dir = std::env::temp_dir();
+        let ref_path = dir.join("raxtax_test_batched_query_ref.cbq");
+        let query_path = dir.join("raxtax_test_batched_query_queries.cbq");
 
-        let tree = parse_reference_taxonomy(&path, KMerEncodingData::new(5).unwrap(), 5).unwrap();
+        // Lineages deliberately not in sorted order, spanning multiple small CBQ blocks, with bins
+        let references: &[(&str, &[u8])] = &[
+            ("r0;tax=p:B,c:B2;BIN_B2", b"ACGTTGCAAGCTTAGC"),
+            ("r1;tax=p:A,c:A1;BIN_A1", b"ACGTTGCAAGGTTAGA"),
+            ("r2;tax=p:C,c:C1;BIN_C1", b"TTTTGGGGCCCCAAAA"),
+            ("r3;tax=p:A,c:A1;BIN_A1", b"ACGTACGTACGTACGT"),
+            ("r4;tax=p:B,c:B1;BIN_B1", b"GCTAAGCTTGCAACGT"),
+        ];
+        // Includes normal queries, a 1-k-mer query, and a 0-k-mer query (all Ns)
+        let queries: &[(&str, &[u8])] = &[
+            ("q0", b"ACGTTGCAAGCTTAGC"),
+            ("q1", b"TTTTGGGGCCCCAAAT"),
+            ("q2", b"ACGTACGTACGAACGT"),
+            ("q3_one_kmer", b"ACGTT"),
+            ("q4_no_kmers", b"NNNNNNNN"),
+        ];
+
+        write_unpaired_cbq(&ref_path, references, true, 64);
+        write_unpaired_cbq(&query_path, queries, true, 64);
+
+        let ref_reader = open_reference_cbq_file(&ref_path).unwrap();
+        let tree =
+            parse_reference_taxonomy(&ref_reader, &ref_path, KMerEncodingData::new(5).unwrap(), 2)
+                .unwrap();
         let num_tips = tree.num_tips;
         let kmers =
             |sequence: &[u8]| seq_to_unique_minenc_canon_kmers(sequence, &tree.encoding_data);
-        let read = |s: &'static str| -> Vec<LabeledSequence> {
-            FastaSequenceReader::new(Box::new(Cursor::new(s)))
-                .try_collect()
-                .unwrap()
-        };
-        let query_kmers = read(query_str)
-            .iter()
-            .map(|query| kmers(&query.sequence))
-            .collect_vec();
 
-        // brute force: intersect the k-mer sets directly, placing each reference at its sorted index
-        let mut expected = vec![0_u32; query_kmers.len() * num_tips];
-        for (file_idx, reference) in read(reference_str).iter().enumerate() {
-            let reference_kmers: HashSet<u32> = kmers(&reference.sequence).into_iter().collect();
+        let query_kmers = queries.iter().map(|&(_, s)| kmers(s)).collect_vec();
+        // Brute-force expected intersections (query-major: query_idx * num_tips + sorted_ref_idx)
+        let mut expected = vec![0_u32; queries.len() * num_tips];
+        for (file_idx, &(_, ref_seq)) in references.iter().enumerate() {
+            let ref_kmer_set: HashSet<u32> = kmers(ref_seq).into_iter().collect();
             for (query_idx, q) in query_kmers.iter().enumerate() {
                 expected[query_idx * num_tips + tree.sorted_idx[file_idx] as usize] =
-                    q.iter().filter(|k| reference_kmers.contains(k)).count() as u32;
+                    q.iter().filter(|k| ref_kmer_set.contains(k)).count() as u32;
             }
         }
         assert!(expected.iter().any(|&c| c > 0));
 
+        // Verify batched intersection + buffer reuse across query batch sizes
         for batch_size in [5, 1, 2, 3, 4] {
+            let mut q_reader =
+                QueryBatchReader::from_file(&query_path, batch_size, &tree.encoding_data, 2, None)
+                    .unwrap();
+            let mut batch = QueryBatch::new();
             let mut kmer_map = KMerMap::new(&tree.encoding_data);
-            let mut intersections = vec![0_u32; query_kmers.len() * num_tips];
-            for_each_reference_batch(
-                &path,
-                batch_size,
+            let mut intersections: Vec<u32> = Vec::new();
+            let mut claimed: Vec<AtomicBool> =
+                (0..num_tips).map(|_| AtomicBool::new(false)).collect();
+            let mut actual_query_major = Vec::new();
+
+            while q_reader.next_batch(&mut batch).unwrap() {
+                let batch_len = batch.len();
+                let needed_len = num_tips * batch_len;
+                let needs_zero = if intersections.capacity() < needed_len {
+                    intersections = vec![0_u32; needed_len];
+                    false
+                } else {
+                    if intersections.len() < needed_len {
+                        intersections.resize(needed_len, 0);
+                    }
+                    true
+                };
+
+                kmer_map.rebuild(batch.as_slice());
+                intersect_references(
+                    &ref_reader,
+                    &tree,
+                    &kmer_map,
+                    &mut intersections[..needed_len],
+                    batch_len,
+                    needs_zero,
+                    &mut claimed,
+                    2,
+                    &ProgressBar::hidden(),
+                )
+                .unwrap();
+
+                let mut transposed = vec![0_u32; needed_len];
+                transpose_query_slab(
+                    &intersections[..needed_len],
+                    num_tips,
+                    batch_len,
+                    0,
+                    batch_len,
+                    &mut transposed,
+                );
+                actual_query_major.extend_from_slice(&transposed);
+            }
+
+            assert_eq!(
+                actual_query_major, expected,
+                "intersections mismatch for query batch size {batch_size}"
+            );
+        }
+
+        // End-to-end `raxtax()` across batch sizes and thread counts (with TSV and binning)
+        let run_e2e =
+            |batch_size: usize, threads: usize| -> Vec<(String, String, String, String)> {
+                let mut q_reader = QueryBatchReader::from_file(
+                    &query_path,
+                    batch_size,
+                    &tree.encoding_data,
+                    threads,
+                    None,
+                )
+                .unwrap();
+                let (sender, receiver) = crossbeam::channel::unbounded::<ResultsToPrint>();
+                raxtax(
+                    &mut q_reader,
+                    &tree,
+                    &ref_reader,
+                    threads,
+                    &sender,
+                    RaxtaxSettings::new(true, true),
+                    queries.len(),
+                )
+                .unwrap();
+                drop(sender);
+                let mut results: Vec<_> = receiver
+                    .into_iter()
+                    .map(|r| {
+                        (
+                            r.query,
+                            r.primary,
+                            r.tsv.expect("tsv enabled"),
+                            r.binning.expect("binning enabled"),
+                        )
+                    })
+                    .collect();
+                results.sort_by(|a, b| a.0.cmp(&b.0));
+                results
+            };
+
+        let baseline = run_e2e(0, 1);
+        assert_eq!(baseline.len(), queries.len());
+        // TSV output must NOT append raw query sequence at the end
+        assert!(!baseline[0].2.ends_with("ACGTTGCAAGCTTAGC"));
+        for (batch_size, threads) in [(1, 1), (2, 2), (3, 4), (5, 2)] {
+            assert_eq!(
+                run_e2e(batch_size, threads),
+                baseline,
+                "e2e mismatch for batch_size={batch_size}, threads={threads}"
+            );
+        }
+
+        std::fs::remove_file(&ref_path).unwrap();
+        std::fs::remove_file(&query_path).unwrap();
+    }
+
+    #[test]
+    fn test_paired_end_classification_matches_n_concatenation() {
+        let dir = std::env::temp_dir();
+        let ref_path = dir.join("raxtax_test_pe_ref.cbq");
+        let pe_query_path = dir.join("raxtax_test_pe_queries.cbq");
+        let se_query_path = dir.join("raxtax_test_se_concat_queries.cbq");
+
+        let references: &[(&str, &[u8])] = &[
+            ("r0;tax=p:A,g:G1;", b"ACGTACGTTTTTGGGGCCCCAAAA"),
+            ("r1;tax=p:B,g:G2;", b"TTAACCGGTTAACCGGTTAACCGG"),
+        ];
+        write_unpaired_cbq(&ref_path, references, true, 1 << 16);
+        write_paired_cbq(
+            &pe_query_path,
+            &[("pair_q", b"ACGTACGTTTTT", b"GGGGCCCCAAAA")],
+            1 << 16,
+        );
+        write_unpaired_cbq(
+            &se_query_path,
+            &[("pair_q", b"ACGTACGTTTTTNGGGGCCCCAAAA")],
+            true,
+            1 << 16,
+        );
+
+        let ref_reader = open_reference_cbq_file(&ref_path).unwrap();
+        let tree =
+            parse_reference_taxonomy(&ref_reader, &ref_path, KMerEncodingData::new(6).unwrap(), 2)
+                .unwrap();
+
+        let classify = |q_path: &std::path::Path| -> Vec<String> {
+            let mut q_reader =
+                QueryBatchReader::from_file(q_path, 4, &tree.encoding_data, 2, None).unwrap();
+            let (sender, receiver) = crossbeam::channel::unbounded::<ResultsToPrint>();
+            raxtax(
+                &mut q_reader,
                 &tree,
-                &mut kmer_map,
-                &query_kmers,
-                &mut intersections,
-                &ProgressBar::hidden(),
+                &ref_reader,
+                2,
+                &sender,
+                RaxtaxSettings::new(false, false),
+                1,
             )
             .unwrap();
-            assert_eq!(intersections, expected, "reference batch size {batch_size}");
+            drop(sender);
+            receiver.into_iter().map(|r| r.primary).collect()
+        };
+
+        assert_eq!(classify(&pe_query_path), classify(&se_query_path));
+
+        std::fs::remove_file(&ref_path).unwrap();
+        std::fs::remove_file(&pe_query_path).unwrap();
+        std::fs::remove_file(&se_query_path).unwrap();
+    }
+
+    #[test]
+    fn test_checkpoint_skip_in_raxtax_emits_only_unprocessed_queries() {
+        let dir = std::env::temp_dir();
+        let ref_path = dir.join("raxtax_test_ckp_ref.cbq");
+        let query_path = dir.join("raxtax_test_ckp_queries.cbq");
+
+        write_unpaired_cbq(
+            &ref_path,
+            &[
+                ("r0;tax=p:A,g:G1;", b"ACGTTGCAAGCTTAGC"),
+                ("r1;tax=p:B,g:G2;", b"TTTTGGGGCCCCAAAA"),
+            ],
+            true,
+            64,
+        );
+        write_unpaired_cbq(
+            &query_path,
+            &[
+                ("q0", b"ACGTTGCAAGCTTAGC"),
+                ("q1", b"TTTTGGGGCCCCAAAA"),
+                ("q2", b"ACGTTGCAAGCTTAGT"),
+            ],
+            true,
+            64,
+        );
+
+        let ref_reader = open_reference_cbq_file(&ref_path).unwrap();
+        let tree =
+            parse_reference_taxonomy(&ref_reader, &ref_path, KMerEncodingData::new(5).unwrap(), 2)
+                .unwrap();
+
+        let mut skip = HashSet::new();
+        skip.insert("q1".to_string());
+
+        let mut q_reader =
+            QueryBatchReader::from_file(&query_path, 1, &tree.encoding_data, 2, Some(&skip))
+                .unwrap();
+        let (sender, receiver) = crossbeam::channel::unbounded::<ResultsToPrint>();
+        raxtax(
+            &mut q_reader,
+            &tree,
+            &ref_reader,
+            2,
+            &sender,
+            RaxtaxSettings::new(false, false),
+            2,
+        )
+        .unwrap();
+        drop(sender);
+
+        let mut labels: Vec<String> = receiver.into_iter().map(|r| r.query).collect();
+        labels.sort();
+        assert_eq!(labels, vec!["q0".to_string(), "q2".to_string()]);
+
+        std::fs::remove_file(&ref_path).unwrap();
+        std::fs::remove_file(&query_path).unwrap();
+    }
+
+    #[test]
+    fn test_paired_end_reference_cbq_with_distinct_mate_headers() {
+        use binseq::cbq::{ColumnarBlockWriter, FileHeaderBuilder};
+        use binseq::SequencingRecordBuilder;
+
+        let dir = std::env::temp_dir();
+        let pe_ref_path = dir.join("raxtax_test_pe_ref_db.cbq");
+        let se_ref_path = dir.join("raxtax_test_se_ref_db.cbq");
+        let query_path = dir.join("raxtax_test_pe_ref_queries.cbq");
+
+        let header = FileHeaderBuilder::new()
+            .paired(true)
+            .headers(true)
+            .qualities(false)
+            .flags(false)
+            .block_size(128)
+            .build();
+        let file = std::fs::File::create(&pe_ref_path).unwrap();
+        let mut writer = ColumnarBlockWriter::new(file, header).unwrap();
+        for (s_hdr, x_hdr, s_seq, x_seq) in [
+            (
+                &b"r0/1;tax=p:A,g:G1;BIN1"[..],
+                &b"r0/2 mate2_without_tax"[..],
+                &b"ACGTACGTTTTT"[..],
+                &b"GGGGCCCCAAAA"[..],
+            ),
+            (
+                &b"r1/1;tax=p:B,g:G2;BIN2"[..],
+                &b"r1/2 mate2_without_tax"[..],
+                &b"TTAACCGGTTAA"[..],
+                &b"CCGGTTAACCGG"[..],
+            ),
+        ] {
+            writer
+                .push(
+                    SequencingRecordBuilder::default()
+                        .s_header(s_hdr)
+                        .x_header(x_hdr)
+                        .s_seq(s_seq)
+                        .x_seq(x_seq)
+                        .build()
+                        .unwrap(),
+                )
+                .unwrap();
         }
-        std::fs::remove_file(&path).unwrap();
+        writer.finish().unwrap();
+
+        write_unpaired_cbq(
+            &se_ref_path,
+            &[
+                ("r0/1;tax=p:A,g:G1;BIN1", b"ACGTACGTTTTTNGGGGCCCCAAAA"),
+                ("r1/1;tax=p:B,g:G2;BIN2", b"TTAACCGGTTAANCCGGTTAACCGG"),
+            ],
+            true,
+            128,
+        );
+        write_unpaired_cbq(
+            &query_path,
+            &[
+                ("q_mate2_hit", b"GGGGCCCCAAAA"),
+                ("q_r1_hit", b"TTAACCGGTTAA"),
+            ],
+            true,
+            128,
+        );
+
+        let run = |r_path: &std::path::Path| -> Vec<(String, String, String)> {
+            let r_reader = open_reference_cbq_file(r_path).unwrap();
+            let tree =
+                parse_reference_taxonomy(&r_reader, r_path, KMerEncodingData::new(6).unwrap(), 2)
+                    .unwrap();
+            let mut q_reader =
+                QueryBatchReader::from_file(&query_path, 2, &tree.encoding_data, 2, None).unwrap();
+            let (sender, receiver) = crossbeam::channel::unbounded::<ResultsToPrint>();
+            raxtax(
+                &mut q_reader,
+                &tree,
+                &r_reader,
+                2,
+                &sender,
+                RaxtaxSettings::new(false, true),
+                2,
+            )
+            .unwrap();
+            drop(sender);
+            let mut out: Vec<_> = receiver
+                .into_iter()
+                .map(|r| (r.query, r.primary, r.binning.unwrap()))
+                .collect();
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out
+        };
+
+        assert_eq!(run(&pe_ref_path), run(&se_ref_path));
+
+        std::fs::remove_file(&pe_ref_path).unwrap();
+        std::fs::remove_file(&se_ref_path).unwrap();
+        std::fs::remove_file(&query_path).unwrap();
     }
 }

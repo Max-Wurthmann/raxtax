@@ -1,12 +1,42 @@
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use binseq::{BinseqRecord, ParallelProcessor, ParallelReader};
 use bitvec::prelude::*;
 use criterion::{criterion_group, criterion_main, Criterion};
 use itertools::Itertools;
-use raxtax::parser::SequenceReader;
+use raxtax::parser::open_cbq_file;
 use raxtax::utils::{
     seq_to_minenc_canon_kmer_iter, seq_to_unique_minenc_canon_kmers, KMerEncodingData,
 };
-use std::collections::HashSet;
-use std::path::PathBuf;
+
+#[derive(Clone)]
+struct FirstSeqExtractor {
+    seq: Arc<Mutex<Vec<u8>>>,
+}
+
+impl ParallelProcessor for FirstSeqExtractor {
+    fn process_record<R: BinseqRecord>(&mut self, record: R) -> binseq::Result<()> {
+        let mut out = self.seq.lock().unwrap();
+        out.clear();
+        out.extend_from_slice(record.sseq());
+        if record.is_paired() {
+            out.push(b'N');
+            out.extend_from_slice(record.xseq());
+        }
+        Ok(())
+    }
+}
+
+fn read_first_cbq_sequence(path: &Path) -> Vec<u8> {
+    let reader = open_cbq_file(path).unwrap();
+    let seq = Arc::new(Mutex::new(Vec::new()));
+    reader
+        .process_parallel_range(FirstSeqExtractor { seq: seq.clone() }, 1, 0..1)
+        .unwrap();
+    Arc::try_unwrap(seq).unwrap().into_inner().unwrap()
+}
 
 // dedup via hashset
 fn seq_to_unique_minenc_canon_kmers_hashset(
@@ -47,19 +77,19 @@ fn seq_to_unique_minenc_canon_kmers_inplace(
 }
 
 /// Benchmarks three dedup strategies for `seq_to_unique_minenc_canon_kmers` (hashset,
-/// bitvec, inplace sort+dedup) against the first sequence of a file named by the
+/// bitvec, inplace sort+dedup) against the first sequence of a `.cbq` file named by the
 /// `KMER_DEDUP_BENCH_FILE` env var (falling back to the bundled example reference
-/// database), at a k-mer size named by `KMER_DEDUP_BENCH_K` (falling back to 11), and
+/// `.cbq` database), at a k-mer size named by `KMER_DEDUP_BENCH_K` (falling back to 11), and
 /// prints the resulting unique k-mer counts for a manual sanity check.
 fn bench_seq_to_unique_minenc_canon_kmers(c: &mut Criterion) {
     let path = std::env::var("KMER_DEDUP_BENCH_FILE")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
             println!(
-                "The path of the file to pull a sequence from can be overridden using KMER_DEDUP_BENCH_FILE=/path/to/file"
+                "The path of the .cbq file to pull a sequence from can be overridden using KMER_DEDUP_BENCH_FILE=/path/to/file.cbq"
             );
-            println!("No env var set, falling back to example/diptera_references.fasta");
-            PathBuf::from("example/diptera_references.fasta")
+            println!("No env var set, falling back to example/diptera_references.cbq");
+            PathBuf::from("example/diptera_references.cbq")
         });
     let k: u32 = std::env::var("KMER_DEDUP_BENCH_K")
         .ok()
@@ -70,13 +100,7 @@ fn bench_seq_to_unique_minenc_canon_kmers(c: &mut Criterion) {
             11
         });
     let encoding_data = KMerEncodingData::new(k).unwrap();
-
-    let sequence = SequenceReader::from_file(&path)
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .sequence;
+    let sequence = read_first_cbq_sequence(&path);
 
     println!(
         "Using first sequence from {} ({} bases) at k={k}",

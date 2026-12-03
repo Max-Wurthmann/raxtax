@@ -10,6 +10,10 @@ pub fn highest_hit_prob_per_reference(
     num_trials: usize,
     intersection_sizes: &[u32],
 ) -> Vec<f64> {
+    if total_num_k_mers == 0 {
+        let prob = 1.0 / intersection_sizes.len() as f64;
+        return vec![prob; intersection_sizes.len()];
+    }
     let intersection_size_counts = {
         let mut counts: HashMap<u32, usize> = HashMap::new();
         intersection_sizes
@@ -232,5 +236,11 @@ mod tests {
         dbg!(&probs);
         assert_almost_eq!(probs.iter().sum::<f64>(), 1.0, 1e-7);
         assert!(probs.windows(2).all(|w| w[0] <= w[1]));
+    }
+
+    #[test]
+    fn test_hit_prob_zero_kmers() {
+        let probs = highest_hit_prob_per_reference(0, 0, &[0, 0, 0, 0]);
+        assert_eq!(probs, vec![0.25, 0.25, 0.25, 0.25]);
     }
 }

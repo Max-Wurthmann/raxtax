@@ -6,8 +6,8 @@ use log::{debug, log_enabled, Level};
 use logging_timer::time;
 
 use crate::{
-    parser::{LabeledSequence, LineageBinPair},
-    utils::{seq_to_unique_minenc_canon_kmers_into, KMerEncodingData},
+    parser::{LineageBinPair, QueryRecord},
+    utils::KMerEncodingData,
 };
 
 #[cfg(feature = "huge_db")]
@@ -17,16 +17,16 @@ pub type IndexType = usize;
 pub type IndexType = u32;
 
 #[cfg(not(feature = "huge_db"))]
-fn check_lineage_size(db_size: usize) {
+fn check_index_size(size: usize) {
     assert!(
-        u32::try_from(db_size).is_ok(),
-        "Too many database sequences to run with 32-bit indices!\n
+        u32::try_from(size).is_ok(),
+        "Too many sequences to run with 32-bit indices!\n
             Re-compile raxtax with '--features huge_db' to enable usize indices."
     );
 }
 
 #[cfg(feature = "huge_db")]
-fn check_lineage_size(_: usize) {}
+fn check_index_size(_: usize) {}
 
 /// The taxonomy of the reference database. Reference sequences are indexed in
 /// lineage-sorted order, so that every `Node::confidence_range` covers a contiguous
@@ -50,7 +50,7 @@ impl Tree {
     /// Builds the taxonomy from the reference labels, given in reference file order.
     #[time("debug", "Tree::{}")]
     pub fn new(mut labels: Vec<LineageBinPair>, encoding_data: KMerEncodingData) -> Result<Self> {
-        check_lineage_size(labels.len());
+        check_index_size(labels.len());
         let mut root = Node::new(String::from("root"), 0, NodeType::Inner);
 
         // stable sort of the file positions by label, so the sequences can be streamed in file
@@ -163,19 +163,14 @@ impl Tree {
     }
 }
 
-/// Maps each minimally-encoded canonical k-mer to the (lineage-sorted) indices of the
-/// reference sequences of one reference batch that contain it.
+/// Maps each minimally-encoded canonical k-mer to the indices of the queries in the current
+/// query batch that contain it.
 ///
-/// CSR layout: for k-mer `k`, the sequences (sequenceIDs) containing it are
-/// data[offsets[k]..offsets[k + 1]] (see [`KMerMap::kmer_row`])
+/// CSR layout: for k-mer `k`, the batch query indices containing it are
+/// `data[offsets[k]..offsets[k + 1]]` in ascending order (see [`KMerMap::kmer_row`]).
 pub struct KMerMap {
     pub offsets: Vec<usize>,
     pub data: Vec<IndexType>,
-
-    /// Scratch buffer for the unique k-mers of the sequence currently being processed by
-    /// `rebuild`. Kept as a field (rather than a local) so its capacity is reused across
-    /// `rebuild` calls instead of being regrown from empty.
-    kmers: Vec<u32>,
 }
 
 impl KMerMap {
@@ -183,31 +178,24 @@ impl KMerMap {
         Self {
             offsets: vec![0_usize; encoding_data.n_unique_codes as usize + 1],
             data: Vec::new(),
-            kmers: Vec::new(),
         }
     }
 
-    /// Rebuilds the map for a batch of reference sequences, where `sequences[0]` is the
-    /// `first_file_idx`-th sequence of the reference file. The buffers are reused across
-    /// batches, a single offsets-sized vector serves for counting, the prefix sum, and the
-    /// fill cursor to avoid any allocation proportional to `n_unique_codes` beyond it.
+    /// Rebuilds the CSR inverted index for a batch of queries whose unique canonical k-mers
+    /// have already been extracted into [`QueryRecord::kmers`]. Reuses both `offsets` and `data`
+    /// allocations across batches; a single `offsets` vector serves for counting, the prefix sum,
+    /// and the fill cursor.
     #[time("debug", "KMerMap::{}")]
-    pub fn rebuild(&mut self, sequences: &[LabeledSequence], first_file_idx: usize, tree: &Tree) {
-        let encoding_data = &tree.encoding_data;
-        let sorted_idx = &tree.sorted_idx[first_file_idx..first_file_idx + sequences.len()];
-        let n = encoding_data.n_unique_codes as usize;
+    pub fn rebuild(&mut self, queries: &[QueryRecord]) {
+        check_index_size(queries.len());
+        let n = self.offsets.len() - 1;
         let offsets = &mut self.offsets;
         offsets.fill(0);
 
-        // pass 1: count unique (k-mer, sequence) occurrences per k-mer, shifted one
-        // slot to the right (offsets[k + 1] holds the count for k-mer k)
-        // the unique k-mers are recomputed per sequence instead of being kept for all
-        // sequences at once, as that would need to coexist in memory with the k-mer map
-        // one k-mer buffer is reused both passes across all ref sequences
-        let kmers = &mut self.kmers;
-        for LabeledSequence { sequence, .. } in sequences {
-            seq_to_unique_minenc_canon_kmers_into(sequence, encoding_data, kmers);
-            for &k_mer in kmers.iter() {
+        // pass 1: count unique (k-mer, query) occurrences per k-mer, shifted one slot
+        // to the right (offsets[k + 1] holds the count for k-mer k)
+        for query in queries {
+            for &k_mer in &query.kmers {
                 offsets[k_mer as usize + 1] += 1;
             }
         }
@@ -217,23 +205,18 @@ impl KMerMap {
             offsets[i + 1] += offsets[i];
         }
 
-        self.data.clear();
-        // when dealing with GiB of data, reserving without `exact` can lead to a lot of wasted memory
-        self.data.reserve_exact(offsets[n]);
-        self.data.resize(offsets[n], IndexType::default());
+        let total_entries = offsets[n];
+        if self.data.capacity() < total_entries {
+            self.data.reserve_exact(total_entries - self.data.len());
+        }
+        self.data.resize(total_entries, IndexType::default());
 
-        // pass 2: fill data, recomputing the unique k-mers of each sequence,
+        // pass 2: fill data in ascending query index order so every row ends up ascending,
         // temporarily reusing offsets[0..n] as a per-k-mer write cursor
-        // (destructive: offsets[k] ends up equal to its own former row-end,
-        // i.e. shifted one slot from where it started)
-        // sequences are visited in sorted-index order, so every row ends up ascending, which
-        // keeps the scattered increments into the intersection buffers cache-friendly
-        let mut order = (0..sequences.len()).collect_vec();
-        order.sort_unstable_by_key(|&i| sorted_idx[i]);
-        for i in order {
-            let idx = sorted_idx[i];
-            seq_to_unique_minenc_canon_kmers_into(&sequences[i].sequence, encoding_data, kmers);
-            for &k_mer in kmers.iter() {
+        // (destructive: offsets[k] ends up equal to its own former row-end)
+        for (query_idx, query) in queries.iter().enumerate() {
+            let idx = query_idx as IndexType;
+            for &k_mer in &query.kmers {
                 let pos = &mut offsets[k_mer as usize];
                 self.data[*pos] = idx;
                 *pos += 1;
@@ -247,7 +230,6 @@ impl KMerMap {
         offsets[0] = 0;
 
         if log_enabled!(Level::Debug) {
-            // log the size of the k-mer map
             let offsets_size = self.offsets.capacity() * size_of::<usize>();
             let data_len = self.data.len() * size_of::<IndexType>();
             let data_cap = self.data.capacity() * size_of::<IndexType>();

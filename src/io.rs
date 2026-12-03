@@ -134,10 +134,10 @@ pub fn write_build_info(out: &mut dyn Write) -> Result<()> {
 #[derive(Parser)]
 #[command(author, version, about)]
 pub struct Args {
-    /// Path to the database fasta or fastq file
+    /// Path to the reference database .cbq file
     #[arg(short, long)]
     pub database_path: PathBuf,
-    /// Path to the query file
+    /// Path to the query .cbq file
     #[arg(short = 'i', long)]
     pub query_file: PathBuf,
     /// k-mer size must satisfy 1 <= k <= 16.
@@ -154,12 +154,6 @@ pub struct Args {
     /// Passing 0 is equivalent to passing the total number of queries in the query file.
     #[arg(long, default_value_t = 4096, verbatim_doc_comment)]
     pub query_batch_size: usize,
-    /// Number of reference sequences to read and turn into a k-mer map per batch.
-    /// Lower values reduce memory usage, but unless the whole reference fits into one batch,
-    /// the reference file is read once per query batch.
-    /// Passing 0 is equivalent to passing the total number of sequences in the reference file.
-    #[arg(long, default_value_t = 0, verbatim_doc_comment)]
-    pub reference_batch_size: usize,
     /// Output primary result file in tsv format
     #[arg(long)]
     pub tsv: bool,
@@ -219,7 +213,9 @@ fn check_incomplete_output(path: &PathBuf, processed_queries: &HashSet<String>) 
         let tmp_path = path.with_extension("tmp");
         let mut tmp_file = File::create(&tmp_path)?;
 
-        writeln!(tmp_file, "{}", retained_lines.join("\n"))?;
+        if !retained_lines.is_empty() {
+            writeln!(tmp_file, "{}", retained_lines.join("\n"))?;
+        }
 
         std::fs::rename(tmp_path, path)?;
     }
@@ -255,6 +251,9 @@ impl Args {
                         check_incomplete_output(&out_path, &ckp.processed_queries)?;
                         if self.tsv {
                             check_incomplete_output(&tsv_path, &ckp.processed_queries)?;
+                        }
+                        if self.binning && binning_path.is_file() {
+                            check_incomplete_output(&binning_path, &ckp.processed_queries)?;
                         }
                         ckp
                     } else {
