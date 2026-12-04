@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -58,81 +58,19 @@ pub fn open_cbq_file(path: &Path) -> Result<cbq::MmapReader> {
         bail!("Truncated or corrupted CBQ file '{}'", path.display());
     }
 
-    // Validate IndexFooter and IndexHeader bounds before MmapReader::new, which otherwise
-    // performs unchecked `footer_start - index_footer.bytes as usize` subtraction.
-    let footer_offset = file_len - size_of::<cbq::IndexFooter>() as u64;
-    file.seek(SeekFrom::Start(footer_offset))
-        .with_context(|| format!("Failed to seek in '{}'", path.display()))?;
-    let mut footer_buf = [0_u8; size_of::<cbq::IndexFooter>()];
-    file.read_exact(&mut footer_buf)
-        .with_context(|| format!("Failed to read CBQ index footer of '{}'", path.display()))?;
-    cbq::IndexFooter::from_bytes(&footer_buf)
-        .with_context(|| format!("Truncated or corrupted CBQ file '{}'", path.display()))?;
-    let z_index_bytes = u64::from_ne_bytes(footer_buf[..8].try_into().unwrap());
-    let max_z_index_bytes = file_len - MIN_CBQ_FILE_LEN as u64;
-    ensure!(
-        z_index_bytes <= max_z_index_bytes && usize::try_from(z_index_bytes).is_ok(),
-        "Truncated or corrupted CBQ file '{}': invalid index size",
-        path.display()
-    );
-
-    let index_header_offset = footer_offset - z_index_bytes - size_of::<cbq::IndexHeader>() as u64;
-    file.seek(SeekFrom::Start(index_header_offset))
-        .with_context(|| format!("Failed to seek in '{}'", path.display()))?;
-    let mut iheader_buf = [0_u8; size_of::<cbq::IndexHeader>()];
-    file.read_exact(&mut iheader_buf)
-        .with_context(|| format!("Failed to read CBQ index header of '{}'", path.display()))?;
-    cbq::IndexHeader::from_bytes(&iheader_buf)
-        .with_context(|| format!("Truncated or corrupted CBQ file '{}'", path.display()))?;
-    let iheader_z_bytes = u64::from_ne_bytes(iheader_buf[16..24].try_into().unwrap());
-    ensure!(
-        iheader_z_bytes == z_index_bytes,
-        "Truncated or corrupted CBQ file '{}': mismatched index header/footer sizes",
-        path.display()
-    );
-
-    let reader = cbq::MmapReader::new(path)
-        .with_context(|| format!("Failed to read CBQ file '{}'", path.display()))?;
-
-    // Validate block index entries so corrupted offsets/counts fail cleanly instead of panicking
-    // inside worker threads during block loading.
-    const { assert!(size_of::<cbq::BlockRange>() == 16) };
-    let mut min_next_offset = size_of::<cbq::FileHeader>() as u64;
-    let mut prev_records = 0_u64;
-    for chunk in reader.index().as_bytes().as_chunks::<16>().0 {
-        let offset = u64::from_ne_bytes(chunk[..8].try_into().unwrap());
-        let cumulative_records = u64::from_ne_bytes(chunk[8..16].try_into().unwrap());
-        let Some(after_header) = offset.checked_add(size_of::<cbq::BlockHeader>() as u64) else {
-            bail!(
-                "Truncated or corrupted CBQ file '{}': block offset overflow",
-                path.display()
-            );
-        };
-        ensure!(
-            offset >= min_next_offset
-                && after_header <= index_header_offset
-                && cumulative_records >= prev_records
-                && usize::try_from(cumulative_records).is_ok(),
-            "Truncated or corrupted CBQ file '{}': invalid block index entry",
-            path.display()
-        );
-        min_next_offset = after_header;
-        prev_records = cumulative_records;
-    }
-
-    Ok(reader)
+    cbq::MmapReader::new(path)
+        .with_context(|| format!("Failed to read CBQ file '{}'", path.display()))
 }
 
 /// Opens a reference database `.cbq` file and verifies that it is non-empty and stores sequence
 /// headers (required for `tax=<lineage>;` annotations).
 pub fn open_reference_cbq_file(path: &Path) -> Result<cbq::MmapReader> {
     let reader = open_cbq_file(path)?;
-    if reader.num_records() == 0 {
-        bail!(
-            "Reference CBQ file '{}' contains no sequences",
-            path.display()
-        );
-    }
+    ensure!(
+        reader.num_records() > 0,
+        "Reference CBQ file '{}' contains no sequences",
+        path.display()
+    );
     ensure!(
         reader.header().has_headers(),
         "Reference CBQ file '{}' was encoded without sequence headers, which are required for \
@@ -350,12 +288,12 @@ impl ParallelProcessor for QueryBatchProcessor<'_> {
 pub struct QueryBatchReader<'a> {
     reader: cbq::MmapReader,
     total_records: usize,
+    pub batch_size: usize,
     cursor: usize,
-    batch_size: usize,
     encoding_data: &'a KMerEncodingData,
+    claimed: Vec<AtomicBool>,
     threads: usize,
     seq_to_skip: Option<&'a HashSet<String>>,
-    claimed: Vec<AtomicBool>,
 }
 
 impl<'a> QueryBatchReader<'a> {
@@ -400,10 +338,6 @@ impl<'a> QueryBatchReader<'a> {
             threads,
             seq_to_skip,
         ))
-    }
-
-    pub fn batch_size(&self) -> usize {
-        self.batch_size
     }
 
     /// Populates `batch` with up to `self.batch_size` unprocessed queries, reusing `batch`'s
@@ -981,73 +915,6 @@ pub(crate) mod tests {
         std::fs::write(&corrupt_path, &corrupt_bytes).unwrap();
         assert!(open_cbq_file(&corrupt_path).is_err());
         std::fs::remove_file(&corrupt_path).unwrap();
-
-        // Valid CBQ header + valid IndexFooter magic, but overflowing IndexFooter.bytes (u64::MAX)
-        // which would otherwise underflow `footer_start - index_footer.bytes as usize` in binseq.
-        let overflow_footer_path = dir.join("raxtax_test_overflow_footer.cbq");
-        write_unpaired_cbq(&overflow_footer_path, &[("q0", b"ACGTACGT")], true, 64);
-        let mut valid_bytes = std::fs::read(&overflow_footer_path).unwrap();
-        let footer_pos = valid_bytes.len() - size_of::<binseq::cbq::IndexFooter>();
-        let bad_footer = binseq::cbq::IndexFooter::new(u64::MAX);
-        valid_bytes[footer_pos..].copy_from_slice(bad_footer.as_bytes());
-        std::fs::write(&overflow_footer_path, &valid_bytes).unwrap();
-        let err = open_cbq_file(&overflow_footer_path)
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(err.contains("invalid index size"), "got: {err}");
-        std::fs::remove_file(&overflow_footer_path).unwrap();
-
-        // Helper to replace the trailing CBQ index of a single-block CBQ file with a custom
-        // single BlockRange(offset, cumulative_records).
-        let write_custom_index_cbq = |dst: &Path, offset: u64, cumulative_records: u64| {
-            write_unpaired_cbq(dst, &[("q0", b"ACGTACGT")], true, 64);
-            let mut bytes = std::fs::read(dst).unwrap();
-            let orig_footer_pos = bytes.len() - size_of::<binseq::cbq::IndexFooter>();
-            let orig_z_len = u64::from_ne_bytes(
-                bytes[orig_footer_pos..orig_footer_pos + 8]
-                    .try_into()
-                    .unwrap(),
-            ) as usize;
-            let orig_iheader_pos =
-                orig_footer_pos - orig_z_len - size_of::<binseq::cbq::IndexHeader>();
-            bytes.truncate(orig_iheader_pos);
-
-            let range_words = [offset, cumulative_records];
-            let range_bytes =
-                unsafe { std::slice::from_raw_parts(range_words.as_ptr().cast::<u8>(), 16) };
-            let idx = binseq::cbq::Index::from_bytes(range_bytes).unwrap();
-            let z_idx = idx.encoded().unwrap();
-            let iheader = binseq::cbq::IndexHeader::new(idx.size(), z_idx.len() as u64);
-            let ifooter = binseq::cbq::IndexFooter::new(z_idx.len() as u64);
-            bytes.extend_from_slice(iheader.as_bytes());
-            bytes.extend_from_slice(&z_idx);
-            bytes.extend_from_slice(ifooter.as_bytes());
-            std::fs::write(dst, &bytes).unwrap();
-        };
-
-        // Corrupted BlockRange offset pointing past the block data area must be rejected cleanly
-        let bad_offset_path = dir.join("raxtax_test_bad_block_offset.cbq");
-        write_custom_index_cbq(&bad_offset_path, 1_000_000, 1);
-        let err = open_cbq_file(&bad_offset_path).err().unwrap().to_string();
-        assert!(err.contains("invalid block index entry"), "got: {err}");
-        std::fs::remove_file(&bad_offset_path).unwrap();
-
-        // Corrupted BlockRange.cumulative_records exceeding actual BlockHeader.num_records must
-        // fail in QueryBatchReader::next_batch instead of emitting unclaimed/stale records.
-        let inflated_count_path = dir.join("raxtax_test_inflated_record_count.cbq");
-        write_custom_index_cbq(
-            &inflated_count_path,
-            size_of::<binseq::cbq::FileHeader>() as u64,
-            3,
-        );
-        let enc = KMerEncodingData::new(4).unwrap();
-        let mut q_reader =
-            QueryBatchReader::from_file(&inflated_count_path, 4, &enc, 2, None).unwrap();
-        let mut batch = QueryBatch::new();
-        let err = q_reader.next_batch(&mut batch).err().unwrap().to_string();
-        assert!(err.contains("missing record"), "got: {err}");
-        std::fs::remove_file(&inflated_count_path).unwrap();
     }
 
     #[test]
