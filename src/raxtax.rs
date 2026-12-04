@@ -132,7 +132,7 @@ pub fn raxtax(
     );
 
     let mut kmer_map = KMerMap::new(&tree.encoding_data);
-    let mut query_batch = QueryBatch::with_capacity(query_reader.batch_size());
+    let mut query_batch = QueryBatch::with_capacity(query_reader.batch_size);
 
     // Reference-major intersection matrix (n_references * batch_len):
     // lineage-sorted reference `r` owns `intersections[r * batch_len..(r + 1) * batch_len]`.

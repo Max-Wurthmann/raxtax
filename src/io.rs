@@ -148,9 +148,7 @@ pub struct Args {
     #[arg(short, long, default_value_t = 0, verbatim_doc_comment)]
     pub threads: usize,
     /// Number of queries to read and process per batch.
-    /// The intersection sizes of a whole batch are kept in memory,
-    /// which takes about 4 bytes * batch size * number of reference sequences.
-    /// Lower values reduce memory usage, but every batch takes one pass over the reference.
+    /// Lower values reduce memory usage significantly. But very low values increase runtime, as every batch requires one pass over the reference.
     /// Passing 0 is equivalent to passing the total number of queries in the query file.
     #[arg(long, default_value_t = 4096, verbatim_doc_comment)]
     pub query_batch_size: u32,
