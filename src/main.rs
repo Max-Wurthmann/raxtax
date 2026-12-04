@@ -119,7 +119,7 @@ fn main() {
 
     let mut query_reader = QueryBatchReader::new(
         query_cbq,
-        args.query_batch_size,
+        args.query_batch_size as usize,
         &tree.encoding_data,
         threads,
         Some(&checkpoint.processed_queries),

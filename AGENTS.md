@@ -6,7 +6,7 @@ This file provides guidance to coding agents when working with code in this repo
 
 - Build (dev): `cargo build`
 - Build (max performance, matches release/dist builds): `cargo build --profile=ultra`
-- Build for databases or query batches with more than 2^32 sequences: add `--features huge_db` (switches `IndexType` from `u32` to `usize`)
+- Build for databases with more than 2^32 reference sequences: add `--features huge_db` (switches `IndexType` from `u32` to `usize`)
 - Run all tests: `cargo test`
 - Run a single test: `cargo test <test_name>` (e.g. `cargo test test_query_batch_reader_batches_and_skips`), or scope to a module with `cargo test --lib parser::`
 - Run the example regression test (marked `#[ignore]` as slow; skipped by plain `cargo test`): `cargo test --release --test example_regression -- --ignored`
@@ -37,7 +37,7 @@ Module responsibilities:
 
 - **`tree.rs`** — taxonomy tree and query-side CSR k-mer index.
   - `Tree`: the reference taxonomy without sequences or k-mers — a multi-furcating `Node` tree built in lineage-sorted order (splitting each lineage on `,`) so each `Node::confidence_range` is a contiguous slice of reference indices, plus `sorted_idx: Vec<IndexType>` mapping reference file record index to lineage-sorted index, and optional bin mappings.
-  - `KMerMap`: CSR-layout inverted index (`offsets: Vec<usize>`, `data: Vec<IndexType>`) mapping each minimally-encoded canonical k-mer to the ascending batch indices of queries in the current query batch that contain it. `KMerMap::rebuild(&[QueryRecord])` performs a two-pass count + fill while reusing `offsets` and `data` across batches.
+  - `KMerMap`: CSR-layout inverted index (`offsets: Vec<usize>`, `data: Vec<u32>`) mapping each minimally-encoded canonical k-mer to the ascending batch indices of queries in the current query batch that contain it. `KMerMap::rebuild(&[QueryRecord])` performs a two-pass count + fill while reusing `offsets` and `data` across batches.
 
 - **`utils.rs`** — ASCII DNA ↔ k-mer encoding (`KMerEncodingData`, `map_ascii_to_two_bit_repr`, `encode`/`canonicalize`/`reverse_complement`, `seq_to_minenc_canon_kmer_iter`, `seq_to_unique_minenc_canon_kmers*`, `record_to_unique_minenc_canon_kmers_into` using Wittler's minimal canonical k-mer encoding), lock-free disjoint slice/row helpers (`DisjointMutSlice`, `DisjointMutRows`) for `binseq` parallel processors, output-string formatting for the three result formats (`get_results*`; `--tsv` does not include raw query sequences), distance/norm helpers, and pinned thread-pool setup (`setup_threadpool_pinned`).
 
@@ -51,7 +51,7 @@ Module responsibilities:
 
 - **`build.rs`** — embeds git commit hash, build profile, rustflags and build date as env vars, surfaced at startup via `io::write_build_info`.
 
-Notable constraints: inputs must be BINSEQ `.cbq` files; k-mer size must satisfy `1 <= k <= 16` (odd k allow a more compact canonical k-mer representation); default `IndexType` (`u32`) caps the reference database and query batch size at ~4 billion sequences unless built with `--features huge_db`.
+Notable constraints: inputs must be BINSEQ `.cbq` files; k-mer size must satisfy `1 <= k <= 16` (odd k allow a more compact canonical k-mer representation); default `IndexType` (`u32`) caps the reference database at ~4 billion sequences unless built with `--features huge_db`, while query batch indices are always `u32`.
 
 # Rust conventions
 

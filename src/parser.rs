@@ -366,15 +366,16 @@ impl<'a> QueryBatchReader<'a> {
         threads: usize,
         seq_to_skip: Option<&'a HashSet<String>>,
     ) -> Self {
-        let total_records = reader.num_records();
+        let num_queries = reader.num_records();
         let effective_batch_size = if batch_size == 0 {
-            total_records.max(1)
+            // interpret batch_size=0 as batch_size=total_queries
+            num_queries.clamp(1, u32::MAX as usize)
         } else {
-            batch_size.min(total_records.max(1))
+            batch_size.min(num_queries.max(1)).min(u32::MAX as usize)
         };
         Self {
             reader,
-            total_records,
+            total_records: num_queries,
             cursor: 0,
             batch_size: effective_batch_size,
             encoding_data,

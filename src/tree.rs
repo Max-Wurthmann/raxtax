@@ -17,16 +17,16 @@ pub type IndexType = usize;
 pub type IndexType = u32;
 
 #[cfg(not(feature = "huge_db"))]
-fn check_index_size(size: usize) {
+fn check_lineage_size(db_size: usize) {
     assert!(
-        u32::try_from(size).is_ok(),
-        "Too many sequences to run with 32-bit indices!\n
+        u32::try_from(db_size).is_ok(),
+        "Too many database sequences to run with 32-bit indices!\n
             Re-compile raxtax with '--features huge_db' to enable usize indices."
     );
 }
 
 #[cfg(feature = "huge_db")]
-fn check_index_size(_: usize) {}
+fn check_lineage_size(_: usize) {}
 
 /// The taxonomy of the reference database. Reference sequences are indexed in
 /// lineage-sorted order, so that every `Node::confidence_range` covers a contiguous
@@ -50,7 +50,7 @@ impl Tree {
     /// Builds the taxonomy from the reference labels, given in reference file order.
     #[time("debug", "Tree::{}")]
     pub fn new(mut labels: Vec<LineageBinPair>, encoding_data: KMerEncodingData) -> Result<Self> {
-        check_index_size(labels.len());
+        check_lineage_size(labels.len());
         let mut root = Node::new(String::from("root"), 0, NodeType::Inner);
 
         // stable sort of the file positions by label, so the sequences can be streamed in file
@@ -170,7 +170,7 @@ impl Tree {
 /// `data[offsets[k]..offsets[k + 1]]` in ascending order (see [`KMerMap::kmer_row`]).
 pub struct KMerMap {
     pub offsets: Vec<usize>,
-    pub data: Vec<IndexType>,
+    pub data: Vec<u32>,
 }
 
 impl KMerMap {
@@ -187,7 +187,11 @@ impl KMerMap {
     /// and the fill cursor.
     #[time("debug", "KMerMap::{}")]
     pub fn rebuild(&mut self, queries: &[QueryRecord]) {
-        check_index_size(queries.len());
+        assert!(
+            u32::try_from(queries.len()).is_ok(),
+            "Query batch size ({}) exceeds u32::MAX; use a smaller --query-batch-size.",
+            queries.len()
+        );
         let n = self.offsets.len() - 1;
         let offsets = &mut self.offsets;
         offsets.fill(0);
@@ -209,13 +213,13 @@ impl KMerMap {
         if self.data.capacity() < total_entries {
             self.data.reserve_exact(total_entries - self.data.len());
         }
-        self.data.resize(total_entries, IndexType::default());
+        self.data.resize(total_entries, 0);
 
         // pass 2: fill data in ascending query index order so every row ends up ascending,
         // temporarily reusing offsets[0..n] as a per-k-mer write cursor
         // (destructive: offsets[k] ends up equal to its own former row-end)
         for (query_idx, query) in queries.iter().enumerate() {
-            let idx = query_idx as IndexType;
+            let idx = query_idx as u32;
             for &k_mer in &query.kmers {
                 let pos = &mut offsets[k_mer as usize];
                 self.data[*pos] = idx;
@@ -231,8 +235,8 @@ impl KMerMap {
 
         if log_enabled!(Level::Debug) {
             let offsets_size = self.offsets.capacity() * size_of::<usize>();
-            let data_len = self.data.len() * size_of::<IndexType>();
-            let data_cap = self.data.capacity() * size_of::<IndexType>();
+            let data_len = self.data.len() * size_of::<u32>();
+            let data_cap = self.data.capacity() * size_of::<u32>();
 
             debug!(
                 "size of k-mer map: {} of offsets, {} of data ({} allocated), {} total",
@@ -244,7 +248,7 @@ impl KMerMap {
         }
     }
 
-    pub fn kmer_row(&self, kmer: usize) -> &[IndexType] {
+    pub fn kmer_row(&self, kmer: usize) -> &[u32] {
         &self.data[self.offsets[kmer]..self.offsets[kmer + 1]]
     }
 }

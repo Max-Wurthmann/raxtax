@@ -73,7 +73,6 @@ impl ParallelProcessor for RefIntersectProcessor<'_> {
             for &query_idx in self.kmer_map.kmer_row(kmer as usize) {
                 // SAFETY: `query_idx` was inserted by `KMerMap::rebuild(queries)`, so
                 // `query_idx < batch_len == row.len()`.
-                #[allow(clippy::unnecessary_cast)]
                 unsafe {
                     *row.get_unchecked_mut(query_idx as usize) += 1;
                 }
