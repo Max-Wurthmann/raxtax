@@ -73,7 +73,7 @@ fn main() {
         exit(exitcode::NOINPUT);
     });
     let query_file = &args.query_file;
-    let query_cbq = open_cbq_file(query_file).unwrap_or_else(|e| {
+    let query_reader = open_cbq_file(query_file).unwrap_or_else(|e| {
         utils::report_error(e, format!("Failed to open {}", query_file.display()));
         exit(exitcode::NOINPUT);
     });
@@ -93,7 +93,7 @@ fn main() {
 
     let settings = RaxtaxSettings::from_args(&args);
 
-    let n_queries = query_cbq.num_records();
+    let n_queries = query_reader.num_records();
     let n_queries_remaining = n_queries.saturating_sub(checkpoint.processed_queries.len());
 
     let (sender, receiver) = crossbeam::channel::unbounded::<ResultsToPrint>();
@@ -118,7 +118,7 @@ fn main() {
     });
 
     let mut query_reader = QueryBatchReader::new(
-        query_cbq,
+        query_reader,
         args.query_batch_size as usize,
         &tree.encoding_data,
         threads,

@@ -2,6 +2,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use ahash::HashSet;
@@ -84,9 +85,9 @@ pub fn open_reference_cbq_file(path: &Path) -> Result<cbq::MmapReader> {
 #[derive(Clone)]
 struct RefTaxonomyProcessor<'a> {
     regex: Regex,
-    slots: DisjointMutSlice<'a, Option<LineageBinPair>>,
+    slots: &'a [OnceLock<LineageBinPair>],
     pb: &'a ProgressBar,
-    batch_count: u64,
+    local_refs_processed: u64,
 }
 
 impl ParallelProcessor for RefTaxonomyProcessor<'_> {
@@ -103,24 +104,30 @@ impl ParallelProcessor for RefTaxonomyProcessor<'_> {
             .to_owned();
         let bin = caps.get(2).map(|bin| bin.as_str().to_owned());
 
-        let slot = self.slots.claim_mut(idx)?;
-        *slot = Some((lineage, bin));
-        self.batch_count += 1;
+        let slot = self.slots.get(idx).with_context(|| {
+            format!(
+                "CBQ record index {idx} out of bounds (expected < {})",
+                self.slots.len()
+            )
+        })?;
+        slot.set((lineage, bin))
+            .map_err(|_| anyhow!("Corrupted CBQ file: duplicate record index {idx}"))?;
+        self.local_refs_processed += 1;
         Ok(())
     }
 
     fn on_batch_complete(&mut self) -> binseq::Result<()> {
-        if self.batch_count > 0 {
-            self.pb.inc(self.batch_count);
-            self.batch_count = 0;
+        if self.local_refs_processed > 0 {
+            self.pb.inc(self.local_refs_processed);
+            self.local_refs_processed = 0;
         }
         Ok(())
     }
 
     fn on_thread_complete(&mut self) -> binseq::Result<()> {
-        if self.batch_count > 0 {
-            self.pb.inc(self.batch_count);
-            self.batch_count = 0;
+        if self.local_refs_processed > 0 {
+            self.pb.inc(self.local_refs_processed);
+            self.local_refs_processed = 0;
         }
         Ok(())
     }
@@ -165,25 +172,21 @@ pub fn parse_reference_taxonomy(
     };
     pb.enable_steady_tick(Duration::from_millis(100));
 
-    let mut slots: Vec<Option<LineageBinPair>> = vec![None; n_references];
-    let mut claimed: Vec<AtomicBool> = (0..n_references).map(|_| AtomicBool::new(false)).collect();
-    {
-        let disjoint_slots = DisjointMutSlice::new(&mut slots, &mut claimed);
-        let processor = RefTaxonomyProcessor {
-            regex,
-            slots: disjoint_slots,
-            pb: &pb,
-            batch_count: 0,
-        };
-        reader.clone().process_parallel(processor, threads)?;
-    }
+    let slots: Vec<OnceLock<LineageBinPair>> = (0..n_references).map(|_| OnceLock::new()).collect();
+    let processor = RefTaxonomyProcessor {
+        regex,
+        slots: &slots,
+        pb: &pb,
+        local_refs_processed: 0,
+    };
+    reader.clone().process_parallel(processor, threads)?;
     pb.finish_and_clear();
 
     let labels: Vec<LineageBinPair> = slots
         .into_iter()
         .enumerate()
         .map(|(i, slot)| {
-            slot.ok_or_else(|| {
+            slot.into_inner().ok_or_else(|| {
                 anyhow!(
                     "Missing reference record at index {i} in '{}'",
                     sequence_path.display()

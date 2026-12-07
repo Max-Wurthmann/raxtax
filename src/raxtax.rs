@@ -29,6 +29,7 @@ impl RaxtaxSettings {
     pub fn new(tsv: bool, binning: bool) -> Self {
         Self { tsv, binning }
     }
+
     pub fn from_args(args: &Args) -> RaxtaxSettings {
         RaxtaxSettings {
             tsv: args.tsv,
@@ -41,12 +42,13 @@ impl RaxtaxSettings {
 struct RefIntersectProcessor<'a> {
     tree: &'a Tree,
     kmer_map: &'a KMerMap,
-    rows: DisjointMutRows<'a, u32>,
-    needs_zero: bool,
     processed_count: &'a AtomicUsize,
     ref_pb: &'a ProgressBar,
-    ref_kmers: Vec<u32>,
-    batch_count: usize,
+    intersect_buffer: DisjointMutRows<'a, u32>,
+    needs_zero: bool,
+    // Local buffer to store k-mers of the current reference
+    local_kmers: Vec<u32>,
+    local_refs_processed: usize,
 }
 
 impl ParallelProcessor for RefIntersectProcessor<'_> {
@@ -58,8 +60,11 @@ impl ParallelProcessor for RefIntersectProcessor<'_> {
                 self.tree.num_tips
             )
         })?;
+
         #[allow(clippy::unnecessary_cast)]
-        let row = self.rows.claim_row_mut(sorted_ref_idx as usize)?;
+        let row = self
+            .intersect_buffer
+            .claim_row_mut(sorted_ref_idx as usize)?;
         if self.needs_zero {
             row.fill(0);
         }
@@ -67,9 +72,9 @@ impl ParallelProcessor for RefIntersectProcessor<'_> {
         utils::record_to_unique_minenc_canon_kmers_into(
             &record,
             &self.tree.encoding_data,
-            &mut self.ref_kmers,
+            &mut self.local_kmers,
         );
-        for &kmer in &self.ref_kmers {
+        for &kmer in &self.local_kmers {
             for &query_idx in self.kmer_map.kmer_row(kmer as usize) {
                 // SAFETY: `query_idx` was inserted by `KMerMap::rebuild(queries)`, so
                 // `query_idx < batch_len == row.len()`.
@@ -79,26 +84,26 @@ impl ParallelProcessor for RefIntersectProcessor<'_> {
             }
         }
 
-        self.batch_count += 1;
+        self.local_refs_processed += 1;
         Ok(())
     }
 
     fn on_batch_complete(&mut self) -> binseq::Result<()> {
-        if self.batch_count > 0 {
+        if self.local_refs_processed > 0 {
             self.processed_count
-                .fetch_add(self.batch_count, Ordering::Relaxed);
-            self.ref_pb.inc(self.batch_count as u64);
-            self.batch_count = 0;
+                .fetch_add(self.local_refs_processed, Ordering::Relaxed);
+            self.ref_pb.inc(self.local_refs_processed as u64);
+            self.local_refs_processed = 0;
         }
         Ok(())
     }
 
     fn on_thread_complete(&mut self) -> binseq::Result<()> {
-        if self.batch_count > 0 {
+        if self.local_refs_processed > 0 {
             self.processed_count
-                .fetch_add(self.batch_count, Ordering::Relaxed);
-            self.ref_pb.inc(self.batch_count as u64);
-            self.batch_count = 0;
+                .fetch_add(self.local_refs_processed, Ordering::Relaxed);
+            self.ref_pb.inc(self.local_refs_processed as u64);
+            self.local_refs_processed = 0;
         }
         Ok(())
     }
@@ -171,6 +176,7 @@ pub fn raxtax(
         let needed_len = n_references
             .checked_mul(batch_len)
             .context("Intersection buffer size overflow")?;
+
         let needs_zero = if intersections.capacity() < needed_len {
             // Drop any smaller previous buffer before allocating so peak memory never doubles.
             drop(std::mem::take(&mut intersections));
@@ -256,12 +262,12 @@ fn intersect_references(
         let processor = RefIntersectProcessor {
             tree,
             kmer_map,
-            rows,
+            intersect_buffer: rows,
             needs_zero,
             processed_count: &processed_count,
             ref_pb,
-            ref_kmers: Vec::new(),
-            batch_count: 0,
+            local_kmers: Vec::new(),
+            local_refs_processed: 0,
         };
         ref_reader.clone().process_parallel(processor, threads)?;
     }

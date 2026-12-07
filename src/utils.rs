@@ -333,10 +333,7 @@ pub fn get_results_tsv(results: &[lineage::EvaluationResult<'_, '_>]) -> String 
 /// Allows worker threads to claim exclusive `&mut T` access to distinct elements of a slice
 /// without locks, enforcing at runtime via `claimed` that every index is claimed at most once.
 pub(crate) struct DisjointMutSlice<'a, T> {
-    ptr: *mut T,
-    len: usize,
-    claimed: &'a [AtomicBool],
-    _marker: PhantomData<&'a mut [T]>,
+    rows: DisjointMutRows<'a, T>,
 }
 
 impl<T> Clone for DisjointMutSlice<'_, T> {
@@ -347,42 +344,18 @@ impl<T> Clone for DisjointMutSlice<'_, T> {
 
 impl<T> Copy for DisjointMutSlice<'_, T> {}
 
-// SAFETY: Each index `idx < len` can be claimed at most once (`claimed[idx].swap(true, ...)`),
-// so no two threads can ever obtain mutable references to the same element.
-unsafe impl<T: Send> Send for DisjointMutSlice<'_, T> {}
-unsafe impl<T: Send> Sync for DisjointMutSlice<'_, T> {}
-
 impl<'a, T> DisjointMutSlice<'a, T> {
     pub(crate) fn new(slice: &'a mut [T], claimed: &'a mut [AtomicBool]) -> Self {
         let len = slice.len();
-        assert!(claimed.len() >= len);
-        for flag in &mut claimed[..len] {
-            *flag.get_mut() = false;
-        }
-        let ptr = slice.as_mut_ptr();
         Self {
-            ptr,
-            len,
-            claimed: &claimed[..len],
-            _marker: PhantomData,
+            rows: DisjointMutRows::new(slice, len, 1, claimed),
         }
     }
 
     #[inline]
-    #[allow(clippy::mut_from_ref)]
     pub(crate) fn claim_mut(&self, idx: usize) -> Result<&'a mut T> {
-        ensure!(
-            idx < self.len,
-            "CBQ record index {idx} out of bounds (expected < {})",
-            self.len
-        );
-        ensure!(
-            !self.claimed[idx].swap(true, Ordering::Relaxed),
-            "Corrupted CBQ file: duplicate record index {idx}"
-        );
-        // SAFETY: `idx < self.len`, `self.ptr` is valid for `self.len` initialized `T` values
-        // for `'a`, and the atomic swap guarantees `idx` is claimed at most once across all threads.
-        Ok(unsafe { &mut *self.ptr.add(idx) })
+        let row = self.rows.claim_row_mut(idx)?;
+        Ok(&mut row[0])
     }
 }
 
@@ -393,7 +366,7 @@ pub(crate) struct DisjointMutRows<'a, T> {
     n_rows: usize,
     row_len: usize,
     claimed: &'a [AtomicBool],
-    _marker: PhantomData<&'a mut [T]>,
+    _marker: PhantomData<&'a mut [T]>, // 0-bytes at compiletime, ensures `'a` lifetime on T
 }
 
 impl<T> Clone for DisjointMutRows<'_, T> {
@@ -416,7 +389,7 @@ impl<'a, T> DisjointMutRows<'a, T> {
         row_len: usize,
         claimed: &'a mut [AtomicBool],
     ) -> Self {
-        assert_eq!(slice.len(), n_rows * row_len);
+        assert_eq!(Some(slice.len()), n_rows.checked_mul(row_len));
         assert!(claimed.len() >= n_rows);
         for flag in &mut claimed[..n_rows] {
             *flag.get_mut() = false;
@@ -436,12 +409,12 @@ impl<'a, T> DisjointMutRows<'a, T> {
     pub(crate) fn claim_row_mut(&self, row: usize) -> Result<&'a mut [T]> {
         ensure!(
             row < self.n_rows,
-            "Reference index {row} out of bounds (expected < {})",
+            "CBQ record index {row} out of bounds (expected < {})",
             self.n_rows
         );
         ensure!(
             !self.claimed[row].swap(true, Ordering::Relaxed),
-            "Corrupted CBQ file: duplicate reference index {row}"
+            "Corrupted CBQ file: duplicate record index {row}"
         );
         // SAFETY: `row < self.n_rows`, `self.ptr` is valid for `self.n_rows * self.row_len`
         // initialized `T` elements for `'a`, and `row` is claimed at most once across all threads.
@@ -568,6 +541,8 @@ pub fn get_thread_ids() -> Result<Vec<usize>> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+
     use binseq::{BinseqRecord, BitSize};
     use itertools::assert_equal;
     use statrs::assert_almost_eq;
@@ -576,7 +551,8 @@ mod tests {
     use crate::utils::{
         cosine_similarity, encode, euclidean_distance_l1, euclidean_norm, get_results_tsv,
         map_ascii_to_two_bit_repr, record_to_unique_minenc_canon_kmers_into, reverse_complement,
-        seq_to_minenc_canon_kmer_iter, seq_to_unique_minenc_canon_kmers, KMerEncodingData,
+        seq_to_minenc_canon_kmer_iter, seq_to_unique_minenc_canon_kmers, DisjointMutRows,
+        DisjointMutSlice, KMerEncodingData,
     };
 
     struct MockPairedRecord<'a> {
@@ -861,5 +837,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_disjoint_mut_slice_and_rows() {
+        // DisjointMutSlice with non-Copy elements, concurrent claims, error checks, and reuse
+        let mut data: Vec<String> = vec![String::new(); 4];
+        let mut claimed: Vec<AtomicBool> = (0..4).map(|_| AtomicBool::new(true)).collect();
+        {
+            let disjoint = DisjointMutSlice::new(&mut data, &mut claimed);
+            std::thread::scope(|s| {
+                for i in 0..4 {
+                    s.spawn(move || {
+                        let slot = disjoint.claim_mut(i).unwrap();
+                        *slot = format!("val_{i}");
+                    });
+                }
+            });
+            assert!(disjoint.claim_mut(2).is_err());
+            assert!(disjoint.claim_mut(4).is_err());
+        }
+        assert_eq!(data, vec!["val_0", "val_1", "val_2", "val_3"]);
+
+        // Reusing `claimed` resets flags
+        {
+            let disjoint = DisjointMutSlice::new(&mut data, &mut claimed);
+            *disjoint.claim_mut(2).unwrap() = String::from("reclaimed_2");
+        }
+        assert_eq!(data[2], "reclaimed_2");
+
+        // DisjointMutRows across threads
+        let mut matrix = vec![0_u32; 3 * 2];
+        let mut row_claimed: Vec<AtomicBool> = (0..3).map(|_| AtomicBool::new(false)).collect();
+        {
+            let rows = DisjointMutRows::new(&mut matrix, 3, 2, &mut row_claimed);
+            std::thread::scope(|s| {
+                for r in 0..3 {
+                    s.spawn(move || {
+                        let row = rows.claim_row_mut(r).unwrap();
+                        row[0] = (r as u32) * 10 + 1;
+                        row[1] = (r as u32) * 10 + 2;
+                    });
+                }
+            });
+            assert!(rows.claim_row_mut(1).is_err());
+            assert!(rows.claim_row_mut(3).is_err());
+        }
+        assert_eq!(matrix, vec![1, 2, 11, 12, 21, 22]);
     }
 }
