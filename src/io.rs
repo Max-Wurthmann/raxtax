@@ -18,7 +18,6 @@ pub struct OutputWriters {
     pub primary: File,
     pub tsv: Option<File>,
     pub binning: Option<File>,
-    pub log: Box<dyn Write + Send>,
     pub progress: File,
 }
 
@@ -174,7 +173,7 @@ pub struct Args {
     pub verbosity: Verbosity<InfoLevel>,
 }
 
-fn check_incomplete_output(path: &PathBuf, processed_queries: &HashSet<String>) -> Result<()> {
+fn check_incomplete_output(path: &Path, processed_queries: &HashSet<String>) -> Result<()> {
     let reader = BufReader::new(File::open(path)?);
     let mut needs_rewrite = false;
     let retained_lines = reader
@@ -233,6 +232,60 @@ fn create_file(path: PathBuf, append: bool) -> std::io::Result<File> {
 }
 
 impl Args {
+    pub fn open_log_file(&self) -> Result<Box<dyn Write + Send>> {
+        let prefix = self.get_prefix();
+        let ckp_path = prefix.join("raxtax.json");
+        if prefix.is_dir() && !ckp_path.is_file() && !self.redo {
+            bail!("Output folder {} already exists! Please specify another folder with -o <PATH> or run with --redo to force overriding existing files!", prefix.display());
+        }
+        std::fs::create_dir_all(&prefix)?;
+        let log_path = prefix.join("raxtax.log");
+        Ok(create_file(log_path, !self.redo).map(|f| Box::new(f) as Box<dyn Write + Send>)?)
+    }
+
+    #[time("info", "Loading Checkpoint")]
+    fn load_checkpoint(
+        &self,
+        ckp_path: &Path,
+        out_path: &Path,
+        tsv_path: &Path,
+        binning_path: &Path,
+    ) -> Result<Checkpoint> {
+        let ckp_file = std::fs::File::open(ckp_path)?;
+        match serde_json::from_reader(ckp_file) {
+            Ok(mut ckp) => {
+                if self.checkpoint_valid(&ckp) {
+                    if log_enabled!(Level::Info) {
+                        info!(
+                            "Restarting from checkpoint {}",
+                            ckp.checkpoint_file.display()
+                        );
+                        eprintln!(
+                            "[INFO ] Restarting from checkpoint {}",
+                            ckp.checkpoint_file.display()
+                        );
+                    }
+                    let progress = BufReader::new(File::open(&ckp.progress_file)?);
+                    ckp.processed_queries = progress.lines().map_while(Result::ok).collect();
+                    check_incomplete_output(out_path, &ckp.processed_queries)?;
+                    if self.tsv {
+                        check_incomplete_output(tsv_path, &ckp.processed_queries)?;
+                    }
+                    if self.binning && binning_path.is_file() {
+                        check_incomplete_output(binning_path, &ckp.processed_queries)?;
+                    }
+                    Ok(ckp)
+                } else {
+                    Checkpoint::new(ckp_path, self)
+                }
+            }
+            Err(e) => {
+                utils::report_error(e.into(), "Failed to read checkpoint!");
+                Checkpoint::new(ckp_path, self)
+            }
+        }
+    }
+
     pub fn get_output(&self) -> Result<(OutputWriters, Checkpoint)> {
         let prefix = self.get_prefix();
         let ckp_path = prefix.join("raxtax.json");
@@ -240,35 +293,10 @@ impl Args {
         let tsv_path = prefix.join("raxtax.tsv");
         let binning_path = prefix.join("raxtax.binning.tsv");
         let checkpoint = if !self.redo && ckp_path.is_file() {
-            let ckp_file = std::fs::File::open(&ckp_path)?;
-            match serde_json::from_reader(ckp_file) {
-                Ok(mut ckp) => {
-                    if self.checkpoint_valid(&ckp) {
-                        let progress = BufReader::new(File::open(&ckp.progress_file)?);
-                        ckp.processed_queries = progress.lines().map_while(Result::ok).collect();
-                        check_incomplete_output(&out_path, &ckp.processed_queries)?;
-                        if self.tsv {
-                            check_incomplete_output(&tsv_path, &ckp.processed_queries)?;
-                        }
-                        if self.binning && binning_path.is_file() {
-                            check_incomplete_output(&binning_path, &ckp.processed_queries)?;
-                        }
-                        ckp
-                    } else {
-                        Checkpoint::new(&ckp_path, self)?
-                    }
-                }
-                Err(e) => {
-                    utils::report_error(e.into(), "Failed to read checkpoint!");
-                    Checkpoint::new(&ckp_path, self)?
-                }
-            }
+            self.load_checkpoint(&ckp_path, &out_path, &tsv_path, &binning_path)?
         } else {
             Checkpoint::new(&ckp_path, self)?
         };
-        if prefix.is_dir() && !ckp_path.is_file() && !self.redo {
-            bail!("Output folder {} already exists! Please specify another folder with -o <PATH> or run with --redo to force overriding existing files!", prefix.display());
-        }
         std::fs::create_dir_all(&prefix)?;
         let tsv_output = if self.tsv {
             Some(create_file(tsv_path, !self.redo)?)
@@ -280,26 +308,11 @@ impl Args {
         } else {
             None
         };
-        let log_path = prefix.join("raxtax.log");
-        let mut log_output =
-            create_file(log_path, !self.redo).map(|f| Box::new(f) as Box<dyn Write + Send>)?;
-        if !self.redo && ckp_path.exists() && self.verbosity.log_level_filter() >= Level::Info {
-            writeln!(
-                log_output,
-                "[INFO ] Restarting from checkpoint {}",
-                checkpoint.checkpoint_file.display()
-            )?;
-            eprintln!(
-                "[INFO ] Restarting from checkpoint {}",
-                checkpoint.checkpoint_file.display()
-            );
-        }
         Ok((
             OutputWriters {
                 primary: create_file(out_path, !self.redo)?,
                 tsv: tsv_output,
                 binning: binning_output,
-                log: log_output,
                 progress: create_file(prefix.join("raxtax.ckp"), !self.redo)?,
             },
             checkpoint,

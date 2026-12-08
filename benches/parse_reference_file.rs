@@ -1,16 +1,14 @@
 use std::path::{Path, PathBuf};
 
 use criterion::{criterion_group, criterion_main, Criterion};
-use raxtax::parser::{
-    open_reference_cbq_file, parse_reference_taxonomy, QueryBatch, QueryBatchReader,
-};
+use raxtax::parser::{open_reference_cbq_file, QueryBatch, QueryBatchReader};
 use raxtax::tree::{KMerMap, Tree};
 use raxtax::utils::KMerEncodingData;
 
 /// Parses the taxonomy of the reference `.cbq` file in parallel.
-fn parse_reference_file(path: &Path, k: u32, threads: usize) -> Tree {
+fn parse_reference_file(path: &Path, threads: usize) -> Tree {
     let reader = open_reference_cbq_file(path).unwrap();
-    parse_reference_taxonomy(&reader, path, KMerEncodingData::new(k).unwrap(), threads).unwrap()
+    Tree::from_parallel_reader(&reader, path, threads).unwrap()
 }
 
 /// Reads all queries from a query `.cbq` file in parallel and builds the query-side [`KMerMap`].
@@ -64,7 +62,6 @@ fn bench_parse_reference_file(c: &mut Criterion) {
         b.iter(|| {
             parse_reference_file(
                 std::hint::black_box(&ref_path),
-                std::hint::black_box(k),
                 std::hint::black_box(threads),
             )
         });
@@ -80,7 +77,7 @@ fn bench_parse_reference_file(c: &mut Criterion) {
         });
     });
 
-    let tree = parse_reference_file(&ref_path, k, threads);
+    let tree = parse_reference_file(&ref_path, threads);
     let (n_queries, _) = build_query_kmer_map(&query_path, k, threads);
     println!(
         "Parsed {} references from {} and built KMerMap for {} queries from {} at k={k}",

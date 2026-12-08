@@ -1,14 +1,18 @@
-use anyhow::Result;
+use std::path::Path;
+use std::sync::OnceLock;
+use std::time::Duration;
 
-use indicatif::HumanBytes;
+use anyhow::{anyhow, ensure, Context, Result};
+use binseq::{cbq, BinseqRecord, ParallelProcessor, ParallelReader};
+use indicatif::{HumanBytes, ProgressBar, ProgressStyle};
 use itertools::Itertools;
 use log::{debug, log_enabled, Level};
-use logging_timer::time;
+use logging_timer::{time, timer};
+use regex::Regex;
 
-use crate::{
-    parser::{LineageBinPair, QueryRecord},
-    utils::KMerEncodingData,
-};
+use crate::{parser::QueryRecord, utils::KMerEncodingData};
+
+pub type LineageBinPair = (String, Option<String>);
 
 #[cfg(feature = "huge_db")]
 pub type IndexType = usize;
@@ -40,16 +44,132 @@ pub struct Tree {
     // maps a reference sequence's position in the reference file to its (lineage-sorted) index
     pub sorted_idx: Vec<IndexType>,
 
-    pub encoding_data: KMerEncodingData,
     pub bin_idx_to_lineage_idxs: Vec<Vec<usize>>,
     pub lineage_idx_to_bin_idx: Vec<Option<usize>>,
     pub num_tips: usize,
 }
 
+#[derive(Clone)]
+struct RefTaxonomyProcessor<'a> {
+    regex: Regex,
+    slots: &'a [OnceLock<LineageBinPair>],
+    pb: &'a ProgressBar,
+    local_refs_processed: u64,
+}
+
+impl ParallelProcessor for RefTaxonomyProcessor<'_> {
+    fn process_record<R: BinseqRecord>(&mut self, record: R) -> binseq::Result<()> {
+        let idx = record.index() as usize;
+        let label = std::str::from_utf8(record.sheader())?.trim();
+        let caps = self.regex.captures(label).with_context(|| {
+            format!("Unexpected taxonomical annotation detected in label {label}")
+        })?;
+        let lineage = caps
+            .get(1)
+            .with_context(|| format!("No taxonomic string found in label {label}"))?
+            .as_str()
+            .to_owned();
+        let bin = caps.get(2).map(|bin| bin.as_str().to_owned());
+
+        let slot = self.slots.get(idx).with_context(|| {
+            format!(
+                "CBQ record index {idx} out of bounds (expected < {})",
+                self.slots.len()
+            )
+        })?;
+        slot.set((lineage, bin))
+            .map_err(|_| anyhow!("Corrupted CBQ file: duplicate record index {idx}"))?;
+        self.local_refs_processed += 1;
+        Ok(())
+    }
+
+    fn on_batch_complete(&mut self) -> binseq::Result<()> {
+        if self.local_refs_processed > 0 {
+            self.pb.inc(self.local_refs_processed);
+            self.local_refs_processed = 0;
+        }
+        Ok(())
+    }
+
+    fn on_thread_complete(&mut self) -> binseq::Result<()> {
+        if self.local_refs_processed > 0 {
+            self.pb.inc(self.local_refs_processed);
+            self.local_refs_processed = 0;
+        }
+        Ok(())
+    }
+}
+
 impl Tree {
+    /// Parses the headers of a reference `.cbq` file in parallel into the taxonomy [`Tree`].
+    #[time("info", "Parsing Reference Lineage Tree")]
+    pub fn from_parallel_reader(
+        reader: &cbq::MmapReader,
+        sequence_path: &Path,
+        threads: usize,
+    ) -> Result<Self> {
+        let n_references = reader.num_records();
+        ensure!(
+            n_references > 0,
+            "Reference CBQ file '{}' contains no sequences",
+            sequence_path.display()
+        );
+        ensure!(
+            reader.header().has_headers(),
+            "Reference CBQ file '{}' was encoded without sequence headers, which are required for \
+             'tax=<lineage>;' annotations. Re-encode with headers enabled using ArcInstitute/bqtools \
+             (https://github.com/ArcInstitute/bqtools).",
+            sequence_path.display()
+        );
+
+        let regex = Regex::new(r"tax=([^;]+);([^;]+)*")?;
+        let pb = if cfg!(test) {
+            ProgressBar::hidden()
+        } else {
+            ProgressBar::new(n_references as u64)
+                .with_style(
+                    ProgressStyle::with_template(
+                        "[{elapsed_precise}] {bar:80.cyan/blue} {pos:>7}/{len:7}[ETA:{eta}] {msg}",
+                    )
+                    .unwrap()
+                    .progress_chars("##-"),
+                )
+                .with_message("Parsing Reference Lineage Tree...")
+        };
+        pb.enable_steady_tick(Duration::from_millis(100));
+
+        let header_tmr = timer!(Level::Info; "Reading Reference Headers");
+        let slots: Vec<OnceLock<LineageBinPair>> =
+            (0..n_references).map(|_| OnceLock::new()).collect();
+        let processor = RefTaxonomyProcessor {
+            regex,
+            slots: &slots,
+            pb: &pb,
+            local_refs_processed: 0,
+        };
+        reader.clone().process_parallel(processor, threads)?;
+        pb.finish_and_clear();
+
+        let labels: Vec<LineageBinPair> = slots
+            .into_iter()
+            .enumerate()
+            .map(|(i, slot)| {
+                slot.into_inner().ok_or_else(|| {
+                    anyhow!(
+                        "Missing reference record at index {i} in '{}'",
+                        sequence_path.display()
+                    )
+                })
+            })
+            .collect::<Result<_>>()?;
+        drop(header_tmr);
+
+        Self::new(labels)
+    }
+
     /// Builds the taxonomy from the reference labels, given in reference file order.
     #[time("debug", "Tree::{}")]
-    pub fn new(mut labels: Vec<LineageBinPair>, encoding_data: KMerEncodingData) -> Result<Self> {
+    pub fn new(mut labels: Vec<LineageBinPair>) -> Result<Self> {
         check_lineage_size(labels.len());
         let mut root = Node::new(String::from("root"), 0, NodeType::Inner);
 
@@ -143,7 +263,6 @@ impl Tree {
             lineages,
             bins: bins.into_iter().unique().collect_vec(),
             sorted_idx,
-            encoding_data,
             bin_idx_to_lineage_idxs,
             lineage_idx_to_bin_idx,
             num_tips: confidence_idx,

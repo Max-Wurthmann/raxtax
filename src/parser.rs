@@ -2,22 +2,12 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-use std::sync::OnceLock;
-use std::time::Duration;
 
 use ahash::HashSet;
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use binseq::{cbq, BinseqRecord, ParallelProcessor, ParallelReader};
-use indicatif::{ProgressBar, ProgressStyle};
-use logging_timer::time;
-use regex::Regex;
 
-use crate::{
-    tree::Tree,
-    utils::{record_to_unique_minenc_canon_kmers_into, DisjointMutSlice, KMerEncodingData},
-};
-
-pub type LineageBinPair = (String, Option<String>);
+use crate::utils::{record_to_unique_minenc_canon_kmers_into, DisjointMutSlice, KMerEncodingData};
 
 const MIN_CBQ_FILE_LEN: usize =
     size_of::<cbq::FileHeader>() + size_of::<cbq::IndexHeader>() + size_of::<cbq::IndexFooter>();
@@ -80,122 +70,6 @@ pub fn open_reference_cbq_file(path: &Path) -> Result<cbq::MmapReader> {
         path.display()
     );
     Ok(reader)
-}
-
-#[derive(Clone)]
-struct RefTaxonomyProcessor<'a> {
-    regex: Regex,
-    slots: &'a [OnceLock<LineageBinPair>],
-    pb: &'a ProgressBar,
-    local_refs_processed: u64,
-}
-
-impl ParallelProcessor for RefTaxonomyProcessor<'_> {
-    fn process_record<R: BinseqRecord>(&mut self, record: R) -> binseq::Result<()> {
-        let idx = record.index() as usize;
-        let label = std::str::from_utf8(record.sheader())?.trim();
-        let caps = self.regex.captures(label).with_context(|| {
-            format!("Unexpected taxonomical annotation detected in label {label}")
-        })?;
-        let lineage = caps
-            .get(1)
-            .with_context(|| format!("No taxonomic string found in label {label}"))?
-            .as_str()
-            .to_owned();
-        let bin = caps.get(2).map(|bin| bin.as_str().to_owned());
-
-        let slot = self.slots.get(idx).with_context(|| {
-            format!(
-                "CBQ record index {idx} out of bounds (expected < {})",
-                self.slots.len()
-            )
-        })?;
-        slot.set((lineage, bin))
-            .map_err(|_| anyhow!("Corrupted CBQ file: duplicate record index {idx}"))?;
-        self.local_refs_processed += 1;
-        Ok(())
-    }
-
-    fn on_batch_complete(&mut self) -> binseq::Result<()> {
-        if self.local_refs_processed > 0 {
-            self.pb.inc(self.local_refs_processed);
-            self.local_refs_processed = 0;
-        }
-        Ok(())
-    }
-
-    fn on_thread_complete(&mut self) -> binseq::Result<()> {
-        if self.local_refs_processed > 0 {
-            self.pb.inc(self.local_refs_processed);
-            self.local_refs_processed = 0;
-        }
-        Ok(())
-    }
-}
-
-/// Parses the headers of a reference `.cbq` file in parallel into the taxonomy [`Tree`].
-#[time("info", "Parsing Reference Lineage Tree")]
-pub fn parse_reference_taxonomy(
-    reader: &cbq::MmapReader,
-    sequence_path: &Path,
-    encoding_data: KMerEncodingData,
-    threads: usize,
-) -> Result<Tree> {
-    let n_references = reader.num_records();
-    if n_references == 0 {
-        bail!(
-            "Reference CBQ file '{}' contains no sequences",
-            sequence_path.display()
-        );
-    }
-    ensure!(
-        reader.header().has_headers(),
-        "Reference CBQ file '{}' was encoded without sequence headers, which are required for \
-         'tax=<lineage>;' annotations. Re-encode with headers enabled using ArcInstitute/bqtools \
-         (https://github.com/ArcInstitute/bqtools).",
-        sequence_path.display()
-    );
-
-    let regex = Regex::new(r"tax=([^;]+);([^;]+)*")?;
-    let pb = if cfg!(test) {
-        ProgressBar::hidden()
-    } else {
-        ProgressBar::new(n_references as u64)
-            .with_style(
-                ProgressStyle::with_template(
-                    "[{elapsed_precise}] {bar:80.cyan/blue} {pos:>7}/{len:7}[ETA:{eta}] {msg}",
-                )
-                .unwrap()
-                .progress_chars("##-"),
-            )
-            .with_message("Parsing Reference Lineage Tree...")
-    };
-    pb.enable_steady_tick(Duration::from_millis(100));
-
-    let slots: Vec<OnceLock<LineageBinPair>> = (0..n_references).map(|_| OnceLock::new()).collect();
-    let processor = RefTaxonomyProcessor {
-        regex,
-        slots: &slots,
-        pb: &pb,
-        local_refs_processed: 0,
-    };
-    reader.clone().process_parallel(processor, threads)?;
-    pb.finish_and_clear();
-
-    let labels: Vec<LineageBinPair> = slots
-        .into_iter()
-        .enumerate()
-        .map(|(i, slot)| {
-            slot.into_inner().ok_or_else(|| {
-                anyhow!(
-                    "Missing reference record at index {i} in '{}'",
-                    sequence_path.display()
-                )
-            })
-        })
-        .collect::<Result<_>>()?;
-
-    Tree::new(labels, encoding_data)
 }
 
 /// A query record in the current batch: its label and its sorted, deduplicated canonical k-mers.
@@ -293,7 +167,7 @@ pub struct QueryBatchReader<'a> {
     total_records: usize,
     pub batch_size: usize,
     cursor: usize,
-    encoding_data: &'a KMerEncodingData,
+    pub encoding_data: &'a KMerEncodingData,
     claimed: Vec<AtomicBool>,
     threads: usize,
     seq_to_skip: Option<&'a HashSet<String>>,
@@ -425,8 +299,7 @@ pub(crate) mod tests {
     use itertools::Itertools;
 
     use super::{
-        open_cbq_file, open_reference_cbq_file, parse_reference_taxonomy, QueryBatch,
-        QueryBatchReader, QueryRecord,
+        open_cbq_file, open_reference_cbq_file, QueryBatch, QueryBatchReader, QueryRecord,
     };
     use crate::tree::{KMerMap, Tree};
     use crate::utils::{
@@ -489,17 +362,17 @@ pub(crate) mod tests {
         write_unpaired_cbq(path, records, true, 1 << 16);
         let reader = open_reference_cbq_file(path).unwrap();
         let encoding_data = KMerEncodingData::new(k).unwrap();
-        let tree = parse_reference_taxonomy(&reader, path, encoding_data, 2).unwrap();
+        let tree = Tree::from_parallel_reader(&reader, path, 2).unwrap();
         let query_records = records
             .iter()
             .map(|&(label, seq)| {
                 QueryRecord::new(
                     label.to_string(),
-                    seq_to_unique_minenc_canon_kmers(seq, &tree.encoding_data),
+                    seq_to_unique_minenc_canon_kmers(seq, &encoding_data),
                 )
             })
             .collect_vec();
-        let mut kmer_map = KMerMap::new(&tree.encoding_data);
+        let mut kmer_map = KMerMap::new(&encoding_data);
         kmer_map.rebuild(&query_records);
         (tree, kmer_map)
     }
@@ -757,8 +630,7 @@ pub(crate) mod tests {
 
         let reader = open_reference_cbq_file(&path).unwrap();
         assert!(reader.num_blocks() > 1);
-        let tree =
-            parse_reference_taxonomy(&reader, &path, KMerEncodingData::new(5).unwrap(), 4).unwrap();
+        let tree = Tree::from_parallel_reader(&reader, &path, 4).unwrap();
         std::fs::remove_file(&path).unwrap();
 
         assert_eq!(tree.num_tips, 20);

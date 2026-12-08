@@ -1,6 +1,5 @@
 use crate::tree::{Node, Tree};
 use itertools::Itertools;
-use logging_timer::time;
 
 use crate::utils;
 
@@ -82,7 +81,6 @@ impl<'a, 'b> Lineage<'a, 'b> {
         }
     }
 
-    #[time("trace")]
     pub fn evaluate(mut self) -> (Vec<EvaluationResult<'a, 'b>>, Option<(String, f64)>) {
         self.eval_recurse(&self.tree.root, &[], &[]);
         // NOTE: This would be the correct maximum leaf confidence and ideally we would normalize with this.
@@ -218,7 +216,6 @@ mod tests {
     use crate::{
         lineage::{EvaluationResult, Lineage},
         tree::Tree,
-        utils::KMerEncodingData,
     };
 
     #[test]
@@ -231,11 +228,7 @@ mod tests {
             "Animalia,Chordata,Mammalia,Carnivora,Felidae,Felis".into(),
         ];
         let bins = vec![None; 5];
-        let tree = Tree::new(
-            lineages.into_iter().zip(bins).collect_vec(),
-            KMerEncodingData::new(8).unwrap(),
-        )
-        .unwrap();
+        let tree = Tree::new(lineages.into_iter().zip(bins).collect_vec()).unwrap();
         let confidence_values = vec![0.1, 0.3, 0.4, 0.004, 0.004];
         tree.print();
         let query_label = String::from("q");
@@ -282,11 +275,7 @@ mod tests {
             "Animalia,Chordata,Mammalia,Carnivora,Felidae,Felis".into(),
         ];
         let bins = vec![None; 7];
-        let tree = Tree::new(
-            lineages.into_iter().zip(bins).collect_vec(),
-            KMerEncodingData::new(8).unwrap(),
-        )
-        .unwrap();
+        let tree = Tree::new(lineages.into_iter().zip(bins).collect_vec()).unwrap();
         let confidence_values = vec![0.05, 0.1, 0.3, 0.4, 0.1, 0.004, 0.004];
         tree.print();
         let query_label = String::from("q");
@@ -346,7 +335,7 @@ mod tests {
                 None,
             ),
         ];
-        let tree = Tree::new(lineages, KMerEncodingData::new(8).unwrap()).unwrap();
+        let tree = Tree::new(lineages).unwrap();
         let confidence_values = vec![0.004, 0.004, 0.004];
         tree.print();
         let query_label = String::from("q");
@@ -391,11 +380,7 @@ mod tests {
             None,
             None,
         ];
-        let tree = Tree::new(
-            lineages.into_iter().zip(bins).collect_vec(),
-            KMerEncodingData::new(8).unwrap(),
-        )
-        .unwrap();
+        let tree = Tree::new(lineages.into_iter().zip(bins).collect_vec()).unwrap();
         let confidence_values = vec![0.05, 0.1, 0.3, 0.4, 0.1, 0.004, 0.004];
         tree.print();
         let query_label = String::from("q");
@@ -425,11 +410,7 @@ mod tests {
             Some("BIN4".into()),
             Some("BIN3".into()),
         ];
-        let tree = Tree::new(
-            lineages.into_iter().zip(bins).collect_vec(),
-            KMerEncodingData::new(8).unwrap(),
-        )
-        .unwrap();
+        let tree = Tree::new(lineages.into_iter().zip(bins).collect_vec()).unwrap();
         let confidence_values = vec![0.05, 0.1, 0.3, 0.4, 0.1, 0.004, 0.004];
         tree.print();
         let query_label = String::from("q");

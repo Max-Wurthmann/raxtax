@@ -6,25 +6,15 @@ use clap::Parser;
 use log::Level;
 use logging_timer::timer;
 use raxtax::io::{self, ResultsToPrint};
-use raxtax::parser::{
-    open_cbq_file, open_reference_cbq_file, parse_reference_taxonomy, QueryBatchReader,
-};
+use raxtax::parser::{open_cbq_file, open_reference_cbq_file, QueryBatchReader};
 use raxtax::raxtax::{raxtax, RaxtaxSettings};
+use raxtax::tree::Tree;
 use raxtax::utils::{self, KMerEncodingData};
 
 fn main() {
-    // Parse args, set up files and other context
+    // Parse args, initialize logger, then load checkpoint/output files
     let args = io::Args::parse();
-    let (
-        io::OutputWriters {
-            primary: mut output,
-            tsv: mut tsv_output,
-            binning: mut binning_output,
-            log: mut log_output,
-            progress: mut progress_output,
-        },
-        checkpoint,
-    ) = args.get_output().unwrap_or_else(|e| {
+    let mut log_output = args.open_log_file().unwrap_or_else(|e| {
         if args.verbosity.log_level_filter() >= Level::Error {
             eprintln!("\x1b[31m[ERROR]\x1b[0m {e}");
         }
@@ -36,9 +26,23 @@ fn main() {
     env_logger::Builder::new()
         .target(env_logger::Target::Pipe(log_output))
         .filter_level(args.verbosity.log_level_filter())
-        .format_timestamp(None)
+        .format_timestamp_secs()
         .format_target(false)
         .init();
+    let total_tmr = timer!(Level::Info; "Total Runtime");
+
+    let (
+        io::OutputWriters {
+            primary: mut output,
+            tsv: mut tsv_output,
+            binning: mut binning_output,
+            progress: mut progress_output,
+        },
+        checkpoint,
+    ) = args.get_output().unwrap_or_else(|e| {
+        utils::report_error(e, "Failed to initialize output files");
+        exit(exitcode::CANTCREAT);
+    });
     if args.pin {
         if let Err(e) = utils::setup_threadpool_pinned(args.threads) {
             utils::report_error(e, "Failed to set up thread pinning! Continuing without");
@@ -58,7 +62,6 @@ fn main() {
         exit(exitcode::OSERR);
     };
     let threads = rayon::current_num_threads();
-    let total_tmr = timer!(Level::Info; "Total Runtime");
 
     let encoding_data = KMerEncodingData::new(args.kmer_size).unwrap_or_else(|e| {
         utils::report_error(e, "Please provide a valid k-mer size.");
@@ -78,7 +81,7 @@ fn main() {
         exit(exitcode::NOINPUT);
     });
 
-    let tree = parse_reference_taxonomy(&ref_reader, &args.database_path, encoding_data, threads)
+    let tree = Tree::from_parallel_reader(&ref_reader, &args.database_path, threads)
         .unwrap_or_else(|e| {
             utils::report_error(
                 e,
@@ -120,7 +123,7 @@ fn main() {
     let mut query_reader = QueryBatchReader::new(
         query_reader,
         args.query_batch_size as usize,
-        &tree.encoding_data,
+        &encoding_data,
         threads,
         Some(&checkpoint.processed_queries),
     );
@@ -148,12 +151,14 @@ fn main() {
     }
 
     drop(sender);
+    let join_tmr = timer!(Level::Info; "Joining IO-thread");
     if writer_handle.join().is_err() {
         utils::report_error(
             anyhow!("IO-thread could not be joined. Check if results are complete!"),
             "",
         );
     };
+    drop(join_tmr);
 
     if args.clean {
         checkpoint.cleanup().unwrap_or_else(|e| {

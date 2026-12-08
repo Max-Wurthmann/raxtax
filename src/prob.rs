@@ -1,10 +1,8 @@
 use ahash::{HashMap, HashMapExt};
 
 use itertools::Itertools;
-use logging_timer::time;
 use statrs::function::factorial::ln_binomial;
 
-#[time("trace")]
 pub fn highest_hit_prob_per_reference(
     total_num_k_mers: u32,
     num_trials: usize,
@@ -76,7 +74,7 @@ pub fn highest_hit_prob_per_reference(
             })
             .collect_vec();
         pmfs.into_iter()
-            .zip_eq(cmfs.into_iter())
+            .zip_eq(cmfs)
             .map(|((i, pmf), cmf)| {
                 (
                     i,

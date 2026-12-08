@@ -5,7 +5,6 @@ use anyhow::{bail, ensure, Result};
 use binseq::BinseqRecord;
 use itertools::Itertools;
 use log::{log_enabled, warn};
-use logging_timer::time;
 use serde::{Deserialize, Serialize};
 
 use crate::lineage;
@@ -240,7 +239,6 @@ pub fn seq_to_minenc_canon_kmer_iter<'a, 'b>(
 /// Extracts all unique sorted canonical k-mers from the given ASCII DNA sequence (`1 <= k <= 16`).
 /// Invalid or ambiguous characters are ignored; any k-mer containing one is skipped.
 /// Canonical k-mers are encoded using Wittler's minimal encoding scheme.
-#[time("trace")]
 pub fn seq_to_unique_minenc_canon_kmers(
     sequence: &[u8],
     encoding_data: &KMerEncodingData,
@@ -253,7 +251,6 @@ pub fn seq_to_unique_minenc_canon_kmers(
 
 /// Like [`seq_to_unique_minenc_canon_kmers`], but writes into `kmers` (cleared first),
 /// reusing its allocation.
-#[time("trace")]
 pub fn seq_to_unique_minenc_canon_kmers_into(
     sequence: &[u8],
     encoding_data: &KMerEncodingData,
@@ -268,7 +265,6 @@ pub fn seq_to_unique_minenc_canon_kmers_into(
 /// Extracts all unique sorted canonical k-mers from a [`BinseqRecord`] into `kmers` (cleared first),
 /// reusing its allocation. For paired-end records, unites the k-mer sets of both mates without
 /// spanning the mate boundary (equivalent to concatenating `sseq`, `N`, and `xseq`).
-#[time("trace")]
 pub fn record_to_unique_minenc_canon_kmers_into<R: BinseqRecord>(
     record: &R,
     encoding_data: &KMerEncodingData,
