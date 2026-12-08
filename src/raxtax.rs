@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 use anyhow::{ensure, Context, Result};
 use binseq::{cbq, BinseqRecord, ParallelProcessor, ParallelReader};
 use indicatif::{HumanBytes, MultiProgress, ProgressBar, ProgressStyle};
-use log::{debug, info, Level};
-use logging_timer::{time, timer};
+use log::{debug, info};
+use logging_timer::time;
 use rayon::prelude::*;
 
 use crate::io::{Args, ResultsToPrint};
@@ -120,7 +120,7 @@ impl ParallelProcessor for RefIntersectProcessor<'_> {
 /// per-reference intersection counts into a reused reference-major `intersections` buffer. Hit
 /// probabilities and lineages for the batch are then evaluated in parallel and sent to the writer
 /// thread.
-#[time("info")]
+#[time("debug")]
 pub fn raxtax(
     query_reader: &mut QueryBatchReader<'_>,
     tree: &Tree,
@@ -194,7 +194,7 @@ pub fn raxtax(
             // Drop any smaller previous buffer before allocating so peak memory never doubles.
             drop(std::mem::take(&mut intersections));
             intersections = vec![0_u32; needed_len];
-            info!(
+            debug!(
                 "Intersection buffer size: {} ({} references x {} queries)",
                 HumanBytes((needed_len * size_of::<u32>()) as u64),
                 n_references,
@@ -249,7 +249,7 @@ pub fn raxtax(
         )?;
 
         info!(
-            "Finished query batch {batch_idx} ({batch_len} queries), Elapsed={:.3?}",
+            "Finished query batch {batch_idx} ({batch_len} queries), Elapsed={:.4?}",
             batch_start.elapsed()
         );
         debug!("Writer queue len after batch {batch_idx}: {}", sender.len());

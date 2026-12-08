@@ -102,7 +102,7 @@ impl ParallelProcessor for RefTaxonomyProcessor<'_> {
 
 impl Tree {
     /// Parses the headers of a reference `.cbq` file in parallel into the taxonomy [`Tree`].
-    #[time("info", "Parsing Reference Lineage Tree")]
+    #[time("info", "Parsed Reference Lineage Tree")]
     pub fn from_parallel_reader(
         reader: &cbq::MmapReader,
         sequence_path: &Path,
@@ -138,7 +138,7 @@ impl Tree {
         };
         pb.enable_steady_tick(Duration::from_millis(100));
 
-        let header_tmr = timer!(Level::Info; "Reading Reference Headers");
+        let header_tmr = timer!(Level::Debug; "Parsed Reference Headers");
         let slots: Vec<OnceLock<LineageBinPair>> =
             (0..n_references).map(|_| OnceLock::new()).collect();
         let processor = RefTaxonomyProcessor {

@@ -3,7 +3,7 @@ use std::process::exit;
 
 use anyhow::{anyhow, Result};
 use clap::Parser;
-use log::Level;
+use log::{log_enabled, Level};
 use logging_timer::timer;
 use raxtax::io::{self, ResultsToPrint};
 use raxtax::parser::{open_cbq_file, open_reference_cbq_file, QueryBatchReader};
@@ -150,8 +150,8 @@ fn main() {
         exit(exitcode::NOINPUT);
     }
 
+    let join_tmr = timer!(Level::Debug; "Joining IO-thread");
     drop(sender);
-    let join_tmr = timer!(Level::Info; "Joining IO-thread");
     if writer_handle.join().is_err() {
         utils::report_error(
             anyhow!("IO-thread could not be joined. Check if results are complete!"),
@@ -169,7 +169,20 @@ fn main() {
         });
     }
 
-    // need to drop the timer manually before exiting, otherwise the timer will not be printed
-    drop(total_tmr);
-    exit(exitcode::OK);
+    // a small print to console
+    if log_enabled!(Level::Info) {
+        let msg = if let Some(ref total_tmr) = total_tmr {
+            format!(
+                "[INFO ] Finished computation. Results written to Folder `{}`. Elapsed time: {:.2?}.",
+                args.prefix.display(),
+                total_tmr.elapsed()
+            )
+        } else {
+            format!(
+                "[INFO ] Finished computation. Results written to Folder `{}`.",
+                args.prefix.display(),
+            )
+        };
+        eprintln!("{msg}");
+    }
 }

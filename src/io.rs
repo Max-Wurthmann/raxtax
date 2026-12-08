@@ -99,7 +99,6 @@ impl Checkpoint {
         Ok(())
     }
 
-    #[time("info", "Checkpoint Cleanup")]
     pub fn cleanup(&self) -> Result<()> {
         if log_enabled!(Level::Info) {
             eprintln!("[INFO ] Removing checkpoint files...");
