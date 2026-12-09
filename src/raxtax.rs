@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use anyhow::{ensure, Context, Result};
 use binseq::{cbq, BinseqRecord, ParallelProcessor, ParallelReader};
 use indicatif::{HumanBytes, MultiProgress, ProgressBar, ProgressStyle};
-use log::{debug, info};
+use log::{debug, info, log_enabled, Level};
 use logging_timer::time;
 use rayon::prelude::*;
 
@@ -173,14 +173,29 @@ pub fn raxtax(
     let pb = multi_pb.add(pb);
     pb.enable_steady_tick(Duration::from_millis(100));
 
+    let total_batches = n_queries.div_ceil(query_reader.batch_size.max(1));
     let mut batch_idx = 0_usize;
     loop {
         let batch_start = Instant::now();
         if !query_reader.next_batch(&mut query_batch)? {
             break;
         }
+        batch_idx += 1;
         let queries = query_batch.as_slice();
         let batch_len = queries.len();
+
+        if log_enabled!(Level::Debug) {
+            let mem = query_batch.memory_usage();
+            debug!(
+                "size of query batch: {} total, {} of records, {} of labels ({} allocated), {} of kmers ({} allocated)",
+                HumanBytes(mem.total_allocated() as u64),
+                HumanBytes(mem.records_allocated as u64),
+                HumanBytes(mem.labels_used as u64),
+                HumanBytes(mem.labels_allocated as u64),
+                HumanBytes(mem.kmers_used as u64),
+                HumanBytes(mem.kmers_allocated as u64),
+            );
+        }
 
         kmer_map.rebuild(queries);
 
@@ -249,11 +264,13 @@ pub fn raxtax(
         )?;
 
         info!(
-            "Finished query batch {batch_idx} ({batch_len} queries), Elapsed={:.4?}",
+            "Finished query batch {batch_idx} / {total_batches}, Elapsed={:.4?}",
             batch_start.elapsed()
         );
-        debug!("Writer queue len after batch {batch_idx}: {}", sender.len());
-        batch_idx += 1;
+        debug!(
+            "Writer queue len after batch {batch_idx} / {total_batches}: {}",
+            sender.len()
+        );
     }
 
     pb.finish();

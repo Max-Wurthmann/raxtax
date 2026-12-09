@@ -90,6 +90,22 @@ impl QueryRecord {
     }
 }
 
+/// Heap memory usage breakdown for a [`QueryBatch`], in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueryBatchMemory {
+    pub records_allocated: usize,
+    pub labels_used: usize,
+    pub labels_allocated: usize,
+    pub kmers_used: usize,
+    pub kmers_allocated: usize,
+}
+
+impl QueryBatchMemory {
+    pub fn total_allocated(&self) -> usize {
+        self.records_allocated + self.labels_allocated + self.kmers_allocated
+    }
+}
+
 /// Reusable buffer of query records for one query batch. Inner `String` and `Vec<u32>` capacities
 /// are retained across [`QueryBatchReader::next_batch`] calls to avoid reallocations.
 #[derive(Debug, Default)]
@@ -120,6 +136,35 @@ impl QueryBatch {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// Computes heap bytes used by active records and total heap bytes allocated
+    /// (including retained capacity in inactive slots from earlier batches).
+    pub fn memory_usage(&self) -> QueryBatchMemory {
+        let records_allocated = self.records.capacity() * size_of::<QueryRecord>();
+        let mut labels_used = 0_usize;
+        let mut labels_allocated = 0_usize;
+        let mut kmers_used = 0_usize;
+        let mut kmers_allocated = 0_usize;
+
+        for record in &self.records[..self.len] {
+            labels_used += record.label.len();
+            labels_allocated += record.label.capacity();
+            kmers_used += record.kmers.len() * size_of::<u32>();
+            kmers_allocated += record.kmers.capacity() * size_of::<u32>();
+        }
+        for record in &self.records[self.len..] {
+            labels_allocated += record.label.capacity();
+            kmers_allocated += record.kmers.capacity() * size_of::<u32>();
+        }
+
+        QueryBatchMemory {
+            records_allocated,
+            labels_used,
+            labels_allocated,
+            kmers_used,
+            kmers_allocated,
+        }
     }
 }
 
@@ -827,6 +872,83 @@ pub(crate) mod tests {
                 records_owned.iter().map(|(l, _)| l.clone()).collect_vec()
             );
         }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn test_query_batch_memory_usage() {
+        let empty = QueryBatch::new();
+        let mem = empty.memory_usage();
+        assert_eq!(mem.records_allocated, 0);
+        assert_eq!(mem.labels_used, 0);
+        assert_eq!(mem.labels_allocated, 0);
+        assert_eq!(mem.kmers_used, 0);
+        assert_eq!(mem.kmers_allocated, 0);
+        assert_eq!(mem.total_allocated(), 0);
+
+        let prealloc = QueryBatch::with_capacity(4);
+        let mem = prealloc.memory_usage();
+        assert_eq!(mem.records_allocated, 4 * size_of::<QueryRecord>());
+        assert_eq!(mem.labels_used, 0);
+        assert_eq!(mem.labels_allocated, 0);
+        assert_eq!(mem.kmers_used, 0);
+        assert_eq!(mem.kmers_allocated, 0);
+        assert_eq!(mem.total_allocated(), 4 * size_of::<QueryRecord>());
+
+        let dir = std::env::temp_dir();
+        let path = dir.join("raxtax_test_query_batch_memory_usage.cbq");
+        let records: &[(&str, &[u8])] = &[
+            ("query_one", b"ACGTACGTACGT"),
+            ("query_two_longer", b"TTTTGGGGCCCCAAAA"),
+            ("q3", b"ACGTACGT"),
+        ];
+        write_unpaired_cbq(&path, records, true, 64);
+
+        let enc = KMerEncodingData::new(4).unwrap();
+        let mut reader = QueryBatchReader::from_file(&path, 2, &enc, 2, None).unwrap();
+        let mut batch = QueryBatch::with_capacity(2);
+
+        // Batch 1: 2 records
+        assert!(reader.next_batch(&mut batch).unwrap());
+        let mem1 = batch.memory_usage();
+        let expected_labels_1: usize = batch.as_slice().iter().map(|r| r.label.len()).sum();
+        let expected_kmers_1: usize = batch
+            .as_slice()
+            .iter()
+            .map(|r| r.kmers.len() * size_of::<u32>())
+            .sum();
+        assert!(mem1.records_allocated >= 2 * size_of::<QueryRecord>());
+        assert_eq!(mem1.labels_used, expected_labels_1);
+        assert!(mem1.labels_allocated >= mem1.labels_used);
+        assert_eq!(mem1.kmers_used, expected_kmers_1);
+        assert!(mem1.kmers_allocated >= mem1.kmers_used);
+        assert_eq!(
+            mem1.total_allocated(),
+            mem1.records_allocated + mem1.labels_allocated + mem1.kmers_allocated
+        );
+
+        // Batch 2: 1 record (slot 1 is inactive but retains its allocated capacity)
+        assert!(reader.next_batch(&mut batch).unwrap());
+        assert_eq!(batch.len(), 1);
+        let mem2 = batch.memory_usage();
+        let expected_labels_2 = batch.as_slice()[0].label.len();
+        let expected_kmers_2 = batch.as_slice()[0].kmers.len() * size_of::<u32>();
+        assert_eq!(mem2.labels_used, expected_labels_2);
+        assert_eq!(mem2.kmers_used, expected_kmers_2);
+        assert!(mem2.labels_allocated >= mem1.labels_allocated);
+        assert!(mem2.kmers_allocated >= mem1.kmers_allocated);
+        assert!(mem2.labels_allocated > mem2.labels_used);
+        assert!(mem2.kmers_allocated > mem2.kmers_used);
+
+        // EOF: 0 active records, retained capacity still accounted for
+        assert!(!reader.next_batch(&mut batch).unwrap());
+        let mem_eof = batch.memory_usage();
+        assert_eq!(mem_eof.labels_used, 0);
+        assert_eq!(mem_eof.kmers_used, 0);
+        assert_eq!(mem_eof.labels_allocated, mem2.labels_allocated);
+        assert_eq!(mem_eof.kmers_allocated, mem2.kmers_allocated);
+        assert_eq!(mem_eof.records_allocated, mem2.records_allocated);
+
         std::fs::remove_file(&path).unwrap();
     }
 }
