@@ -146,9 +146,9 @@ pub struct Args {
     #[arg(short, long, default_value_t = 0, verbatim_doc_comment)]
     pub threads: usize,
     /// Number of queries to read and process per batch.
-    /// Lower values reduce memory usage significantly. But very low values increase runtime, as every batch requires one pass over the reference.
+    /// Larger values can significantly speed up computation, but require more memory.
     /// Passing 0 is equivalent to passing the total number of queries in the query file.
-    #[arg(long, default_value_t = 4096, verbatim_doc_comment)]
+    #[arg(short = 'b', long, verbatim_doc_comment)]
     pub query_batch_size: u32,
     /// Output primary result file in tsv format
     #[arg(long)]
