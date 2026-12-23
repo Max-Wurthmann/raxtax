@@ -482,28 +482,72 @@ pub fn setup_threadpool_pinned(num_threads: usize) -> Result<()> {
     let (cpus, n_physical) = PINNED_CPUS
         .get()
         .ok_or_else(|| anyhow::anyhow!("CPU topology not discovered yet"))?;
+    ensure!(
+        !cpus.is_empty(),
+        "No CPU cores available for thread pinning!"
+    );
 
-    if n_physical.is_some() && n_physical.unwrap() < num_threads {
-        warn!("Only at most {} physical cores are available!", cpus.len());
+    if num_threads > cpus.len() {
+        let msg = format!(
+            "Requested {} threads, but only {} logical cores are available; capping to {}.",
+            num_threads,
+            cpus.len(),
+            cpus.len()
+        );
+        warn!("{msg}");
         if log_enabled!(log::Level::Warn) {
-            eprintln!(
-                "\x1b[33m[WARN ]\x1b[0m Only at most {} physical cores are available!",
-                cpus.len()
-            );
+            eprintln!("\x1b[33m[WARN ]\x1b[0m {msg}");
         }
+    }
+
+    let max_num_threads = if num_threads == 0 {
+        cpus.len()
+    } else {
+        num_threads.min(cpus.len())
     };
 
-    let max_num_threads = num_threads.min(cpus.len());
+    if let Some(n_phys) = *n_physical {
+        if max_num_threads > n_phys {
+            let msg = format!(
+                "Only {n_phys} physical cores are available; pinning {max_num_threads} threads across {n_phys} physical cores and {} SMT sibling(s).",
+                max_num_threads - n_phys
+            );
+            info!("{msg}");
+            if log_enabled!(log::Level::Info) {
+                eprintln!("[INFO ] {msg}");
+            }
+        }
+    }
+
     rayon::ThreadPoolBuilder::new()
         .num_threads(max_num_threads)
         .start_handler(move |index| {
-            core_affinity::set_for_current(cpus[index]);
+            if !core_affinity::set_for_current(cpus[index]) {
+                warn!(
+                    "Failed to pin rayon thread {index} to CPU {}",
+                    cpus[index].id
+                );
+            }
         })
         .build_global()?;
     Ok(())
 }
 
 static PINNED_CPUS: OnceLock<(Vec<core_affinity::CoreId>, Option<usize>)> = OnceLock::new();
+
+pub(crate) fn pinning_enabled() -> bool {
+    PINNED_CPUS.get().is_some()
+}
+
+#[cold]
+pub(crate) fn pin_current_thread(tid: usize) {
+    if let Some((cpus, _)) = PINNED_CPUS.get() {
+        let core_id = cpus[tid % cpus.len()];
+        if !core_affinity::set_for_current(core_id) {
+            warn!("Failed to pin worker thread {tid} to CPU {}", core_id.id);
+        }
+    }
+}
 
 pub fn discover_cpus() -> Result<()> {
     let (ids, n_physical) = {
@@ -515,20 +559,26 @@ pub fn discover_cpus() -> Result<()> {
                 );
                 (ids, Some(n_physical))
             } else {
-                info!("Failed to discover cpu topology. Threads will be pinned to logical cores instead of physical cores.");
+                let msg = "Failed to discover cpu topology. Threads will be pinned to logical cores instead of physical cores.";
+                info!("{msg}");
                 if log_enabled!(log::Level::Info) {
-                    eprintln!("\x1b[34m[INFO ]\x1b[0m Failed to discover cpu topology. Threads will be pinned to logical cores instead of physical cores.");
+                    eprintln!("\x1b[34m[INFO ]\x1b[0m {msg}");
                 }
                 (get_cores()?, None)
             }
         } else {
-            info!("Unable to discover cpu topology on non-linux systems. Threads will be pinned to logical cores instead of physical cores.");
+            let msg = "Unable to discover cpu topology on non-linux systems. Threads will be pinned to logical cores instead of physical cores.";
+            info!("{msg}");
             if log_enabled!(log::Level::Info) {
-                eprintln!("\x1b[34m[INFO ]\x1b[0m Failed to discover cpu topology. Threads will be pinned to logical cores instead of physical cores.");
+                eprintln!("\x1b[34m[INFO ]\x1b[0m {msg}");
             }
             (get_cores()?, None)
         }
     };
+    ensure!(
+        !ids.is_empty(),
+        "No CPU cores available for thread pinning!"
+    );
 
     PINNED_CPUS
         .set((
@@ -543,17 +593,20 @@ pub fn discover_cpus() -> Result<()> {
 }
 
 fn get_cores() -> Result<Vec<usize>> {
-    core_affinity::get_core_ids()
-        .ok_or_else(|| anyhow::anyhow!("Failed to get core IDs"))
-        .map(|cores| cores.into_iter().map(|c| c.id).sorted().collect_vec())
+    let cores =
+        core_affinity::get_core_ids().ok_or_else(|| anyhow::anyhow!("Failed to get core IDs"))?;
+    ensure!(!cores.is_empty(), "Failed to get core IDs");
+    Ok(cores.into_iter().map(|c| c.id).sorted().collect_vec())
 }
 
 fn get_cores_physical_first_linux() -> Result<(Vec<usize>, usize)> {
     let read_usize =
         |path: &str| -> Result<usize> { Ok(fs::read_to_string(path)?.trim().parse::<usize>()?) };
 
-    let allowed_cores = core_affinity::get_core_ids().unwrap_or_default();
-    let mut by_physical: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+    let allowed_cores =
+        core_affinity::get_core_ids().ok_or_else(|| anyhow::anyhow!("Failed to get core IDs"))?;
+    ensure!(!allowed_cores.is_empty(), "Failed to get core IDs");
+    let mut by_physical: BTreeMap<(usize, usize, usize), Vec<usize>> = BTreeMap::new();
 
     for core in allowed_cores {
         let id = core.id;
@@ -561,9 +614,11 @@ fn get_cores_physical_first_linux() -> Result<(Vec<usize>, usize)> {
         let pkg = read_usize(&format!(
             "/sys/devices/system/cpu/cpu{id}/topology/physical_package_id"
         ))?;
+        let die =
+            read_usize(&format!("/sys/devices/system/cpu/cpu{id}/topology/die_id")).unwrap_or(0);
         let core_id = read_usize(&format!("/sys/devices/system/cpu/cpu{id}/topology/core_id"))?;
 
-        by_physical.entry((pkg, core_id)).or_default().push(id);
+        by_physical.entry((pkg, die, core_id)).or_default().push(id);
     }
 
     let mut physical_first = Vec::new();

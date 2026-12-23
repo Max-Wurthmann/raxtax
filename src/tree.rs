@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -10,7 +11,10 @@ use log::{debug, log_enabled, Level};
 use logging_timer::{time, timer};
 use regex::Regex;
 
-use crate::{parser::QueryRecord, utils::KMerEncodingData};
+use crate::{
+    parser::QueryRecord,
+    utils::{pin_current_thread, KMerEncodingData},
+};
 
 pub type LineageBinPair = (String, Option<String>);
 
@@ -55,10 +59,16 @@ struct RefTaxonomyProcessor<'a> {
     slots: &'a [OnceLock<LineageBinPair>],
     pb: &'a ProgressBar,
     local_refs_processed: u64,
+    // Option is thread_local, None if no pinning is required (anymore). Some if pinning is enabled, and the AtomicUsize is used to assign a unique thread ID to each thread.
+    next_tid: Option<&'a AtomicUsize>,
 }
 
 impl ParallelProcessor for RefTaxonomyProcessor<'_> {
     fn process_record<R: BinseqRecord>(&mut self, record: R) -> binseq::Result<()> {
+        if let Some(next_tid) = self.next_tid.take() {
+            // called once per thread if pin is enabled, not at all otherwise
+            pin_current_thread(next_tid.fetch_add(1, Ordering::Relaxed));
+        }
         let idx = record.index() as usize;
         let label = std::str::from_utf8(record.sheader())?.trim();
         let caps = self.regex.captures(label).with_context(|| {
@@ -141,11 +151,13 @@ impl Tree {
         let header_tmr = timer!(Level::Debug; "Parsed Reference Headers");
         let slots: Vec<OnceLock<LineageBinPair>> =
             (0..n_references).map(|_| OnceLock::new()).collect();
+        let next_tid = AtomicUsize::new(0);
         let processor = RefTaxonomyProcessor {
             regex,
             slots: &slots,
             pb: &pb,
             local_refs_processed: 0,
+            next_tid: crate::utils::pinning_enabled().then_some(&next_tid),
         };
         reader.clone().process_parallel(processor, threads)?;
         pb.finish_and_clear();

@@ -50,10 +50,16 @@ struct RefIntersectProcessor<'a> {
     // Local buffer to store k-mers of the current reference
     local_kmers: Vec<u32>,
     local_refs_processed: usize,
+    // Option is thread_local, None if no pinning is required (anymore). Some if pinning is enabled, and the AtomicUsize is used to assign a unique thread ID to each thread.
+    next_tid: Option<&'a AtomicUsize>,
 }
 
 impl ParallelProcessor for RefIntersectProcessor<'_> {
     fn process_record<R: BinseqRecord>(&mut self, record: R) -> binseq::Result<()> {
+        if let Some(next_tid) = self.next_tid.take() {
+            // called once per thread if pin is enabled, not at all otherwise
+            utils::pin_current_thread(next_tid.fetch_add(1, Ordering::Relaxed));
+        }
         let file_idx = record.index() as usize;
         let &sorted_ref_idx = self.tree.sorted_idx.get(file_idx).with_context(|| {
             format!(
@@ -296,6 +302,7 @@ fn intersect_references(
 ) -> Result<()> {
     let n_references = tree.num_tips;
     let processed_count = AtomicUsize::new(0);
+    let next_tid = AtomicUsize::new(0);
     {
         let rows = DisjointMutRows::new(intersections, n_references, batch_len, ref_claimed);
         let processor = RefIntersectProcessor {
@@ -308,6 +315,7 @@ fn intersect_references(
             ref_pb,
             local_kmers: Vec::new(),
             local_refs_processed: 0,
+            next_tid: utils::pinning_enabled().then_some(&next_tid),
         };
         ref_reader.clone().process_parallel(processor, threads)?;
     }

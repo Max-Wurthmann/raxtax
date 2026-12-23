@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use ahash::HashSet;
 use anyhow::{bail, ensure, Context, Result};
@@ -174,10 +174,16 @@ struct QueryBatchProcessor<'a> {
     encoding_data: &'a KMerEncodingData,
     seq_to_skip: Option<&'a HashSet<String>>,
     slots: DisjointMutSlice<'a, QueryRecord>,
+    // Option is thread_local, None if no pinning is required (anymore). Some if pinning is enabled, and the AtomicUsize is used to assign a unique thread ID to each thread.
+    next_tid: Option<&'a AtomicUsize>,
 }
 
 impl ParallelProcessor for QueryBatchProcessor<'_> {
     fn process_record<R: BinseqRecord>(&mut self, record: R) -> binseq::Result<()> {
+        if let Some(next_tid) = self.next_tid.take() {
+            // called once per thread if pin is enabled, not at all otherwise
+            crate::utils::pin_current_thread(next_tid.fetch_add(1, Ordering::Relaxed));
+        }
         let global_idx = record.index() as usize;
         let local_idx = global_idx.checked_sub(self.range_start).with_context(|| {
             format!(
@@ -287,11 +293,13 @@ impl<'a> QueryBatchReader<'a> {
             {
                 let target_slice = &mut batch.records[filled..filled + chunk_len];
                 let slots = DisjointMutSlice::new(target_slice, &mut self.claimed);
+                let next_tid = AtomicUsize::new(0);
                 let processor = QueryBatchProcessor {
                     range_start: chunk_start,
                     encoding_data: self.encoding_data,
                     seq_to_skip: self.seq_to_skip,
                     slots,
+                    next_tid: crate::utils::pinning_enabled().then_some(&next_tid),
                 };
                 self.reader.clone().process_parallel_range(
                     processor,
