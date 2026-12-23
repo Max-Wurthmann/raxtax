@@ -9,7 +9,7 @@ use raxtax::io::{self, ResultsToPrint};
 use raxtax::parser::{open_cbq_file, open_reference_cbq_file, QueryBatchReader};
 use raxtax::raxtax::{raxtax, RaxtaxSettings};
 use raxtax::tree::Tree;
-use raxtax::utils::{self, KMerEncodingData};
+use raxtax::utils::{self, discover_cpus, setup_threadpool_pinned, KMerEncodingData};
 
 fn main() {
     // Parse args, initialize logger, then load checkpoint/output files
@@ -43,8 +43,9 @@ fn main() {
         utils::report_error(e, "Failed to initialize output files");
         exit(exitcode::CANTCREAT);
     });
+
     if args.pin {
-        if let Err(e) = utils::setup_threadpool_pinned(args.threads) {
+        if let Err(e) = discover_cpus().and_then(|_| setup_threadpool_pinned(args.threads)) {
             utils::report_error(e, "Failed to set up thread pinning! Continuing without");
             if let Err(e) = rayon::ThreadPoolBuilder::new()
                 .num_threads(args.threads)

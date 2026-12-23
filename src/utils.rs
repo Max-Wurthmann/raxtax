@@ -1,10 +1,13 @@
+use std::collections::BTreeMap;
+use std::fs;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 use anyhow::{bail, ensure, Result};
 use binseq::BinseqRecord;
 use itertools::Itertools;
-use log::{log_enabled, warn};
+use log::{debug, info, log_enabled, warn};
 use serde::{Deserialize, Serialize};
 
 use crate::lineage;
@@ -476,8 +479,11 @@ pub fn report_error(e: anyhow::Error, message: impl std::fmt::Display) {
 }
 
 pub fn setup_threadpool_pinned(num_threads: usize) -> Result<()> {
-    let cpus = get_thread_ids()?;
-    if cpus.len() < num_threads {
+    let (cpus, n_physical) = PINNED_CPUS
+        .get()
+        .ok_or_else(|| anyhow::anyhow!("CPU topology not discovered yet"))?;
+
+    if n_physical.is_some() && n_physical.unwrap() < num_threads {
         warn!("Only at most {} physical cores are available!", cpus.len());
         if log_enabled!(log::Level::Warn) {
             eprintln!(
@@ -486,53 +492,94 @@ pub fn setup_threadpool_pinned(num_threads: usize) -> Result<()> {
             );
         }
     };
+
     let max_num_threads = num_threads.min(cpus.len());
     rayon::ThreadPoolBuilder::new()
         .num_threads(max_num_threads)
         .start_handler(move |index| {
-            core_affinity::set_for_current(core_affinity::CoreId { id: cpus[index] });
+            core_affinity::set_for_current(cpus[index]);
         })
         .build_global()?;
     Ok(())
 }
 
-pub fn get_thread_ids() -> Result<Vec<usize>> {
-    if cfg!(target_os = "linux") {
-        let mut used_physical = std::collections::HashSet::new();
-        let mut all_cpus = Vec::new();
-        let mut preferred_cpus = Vec::new();
-        let total_num_cores = core_affinity::get_core_ids().unwrap().len();
-        for cpu in 0..total_num_cores {
-            let core_id_path = format!("/sys/devices/system/cpu/cpu{}/topology/core_id", cpu);
-            let socket_id_path = format!(
-                "/sys/devices/system/cpu/cpu{}/topology/physical_package_id",
-                cpu
-            );
-            let core_id = std::fs::read_to_string(core_id_path)?
-                .trim()
-                .parse::<usize>()?;
-            let socket_id = std::fs::read_to_string(socket_id_path)?
-                .trim()
-                .parse::<usize>()?;
+static PINNED_CPUS: OnceLock<(Vec<core_affinity::CoreId>, Option<usize>)> = OnceLock::new();
 
-            all_cpus.push((core_id, socket_id, cpu));
-        }
-        all_cpus
-            .into_iter()
-            .sorted()
-            .for_each(|(core, socket, cpu)| {
-                if !used_physical.contains(&(core, socket)) {
-                    preferred_cpus.push(cpu);
-                    used_physical.insert((core, socket));
+pub fn discover_cpus() -> Result<()> {
+    let (ids, n_physical) = {
+        if cfg!(target_os = "linux") {
+            if let Ok((ids, n_physical)) = get_cores_physical_first_linux() {
+                debug!(
+                    "Discovered cores: {:?}, of which the first {} are physical cores",
+                    ids, n_physical
+                );
+                (ids, Some(n_physical))
+            } else {
+                info!("Failed to discover cpu topology. Threads will be pinned to logical cores instead of physical cores.");
+                if log_enabled!(log::Level::Info) {
+                    eprintln!("\x1b[34m[INFO ]\x1b[0m Failed to discover cpu topology. Threads will be pinned to logical cores instead of physical cores.");
                 }
-            });
-        Ok(preferred_cpus)
-    } else if let Some(available_cores) = core_affinity::get_core_ids() {
-        warn!("Thread-pinning used on non-linux system. Avoiding hyper-threading is not implemented for your platform!");
-        Ok(available_cores.into_iter().map(|c| c.id).collect_vec())
-    } else {
-        anyhow::bail!("Failed to get CPU information!")
+                (get_cores()?, None)
+            }
+        } else {
+            info!("Unable to discover cpu topology on non-linux systems. Threads will be pinned to logical cores instead of physical cores.");
+            if log_enabled!(log::Level::Info) {
+                eprintln!("\x1b[34m[INFO ]\x1b[0m Failed to discover cpu topology. Threads will be pinned to logical cores instead of physical cores.");
+            }
+            (get_cores()?, None)
+        }
+    };
+
+    PINNED_CPUS
+        .set((
+            ids.into_iter()
+                .map(|id| core_affinity::CoreId { id })
+                .collect(),
+            n_physical,
+        ))
+        .map_err(|_| anyhow::anyhow!("Failed to set pinned CPUs"))?;
+
+    Ok(())
+}
+
+fn get_cores() -> Result<Vec<usize>> {
+    core_affinity::get_core_ids()
+        .ok_or_else(|| anyhow::anyhow!("Failed to get core IDs"))
+        .map(|cores| cores.into_iter().map(|c| c.id).sorted().collect_vec())
+}
+
+fn get_cores_physical_first_linux() -> Result<(Vec<usize>, usize)> {
+    let read_usize =
+        |path: &str| -> Result<usize> { Ok(fs::read_to_string(path)?.trim().parse::<usize>()?) };
+
+    let allowed_cores = core_affinity::get_core_ids().unwrap_or_default();
+    let mut by_physical: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+
+    for core in allowed_cores {
+        let id = core.id;
+
+        let pkg = read_usize(&format!(
+            "/sys/devices/system/cpu/cpu{id}/topology/physical_package_id"
+        ))?;
+        let core_id = read_usize(&format!("/sys/devices/system/cpu/cpu{id}/topology/core_id"))?;
+
+        by_physical.entry((pkg, core_id)).or_default().push(id);
     }
+
+    let mut physical_first = Vec::new();
+    let mut smt_siblings = Vec::new();
+
+    for (_, mut logical_ids) in by_physical {
+        logical_ids.sort_unstable();
+        if let Some((&first, rest)) = logical_ids.split_first() {
+            physical_first.push(first);
+            smt_siblings.extend_from_slice(rest);
+        }
+    }
+    let n_physical = physical_first.len();
+
+    physical_first.extend(smt_siblings);
+    Ok((physical_first, n_physical))
 }
 
 #[cfg(test)]
